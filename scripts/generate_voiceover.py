@@ -265,17 +265,17 @@ Strict Timing & Output Rules:
 1. Provide TWO clearly separated sections using the exact markers `===SCRIPT_TXT===` and `===SUBTITLES_SRT===`.
 2. **CRITICAL — EXACT VISUAL-ONSET SYNC (NO DELAYED COMMENTARY):**
    - Every spoken line's start time `[MM:SS` MUST match the **exact second that specific visual/subject first appears on screen** (`0.0s` onset).
-   - **NEVER** start describing a visual 5–7 seconds late after the camera has already cut away to a different scene (for example, never mention a petrol pump after the video has already moved on to a bus).
-   - Do NOT insert artificial mandatory silent gaps between lines. If a new visual/event appears immediately, start the next line right when it appears. Only leave natural 1–3 second breathing pauses when nothing new happens.
-   - It is completely fine if a spoken sentence slightly finishes 1–2 seconds into the next shot, as long as it **begins at the exact moment its subject appears**.
+   - **NEVER** start describing a visual 5–7 seconds late after the camera has already cut away to a different scene.
+   - Do NOT insert artificial mandatory silent gaps between lines. Only leave natural 1–3 second breathing pauses when nothing new happens.
+   - Ensure each spoken segment finishes cleanly before the next segment's start timestamp so two lines NEVER overlap.
 3. Under `===SCRIPT_TXT===`:
    - Cover the video smoothly from `00:00` to `{dur_str}`.
    - Start at `00:00` with a warm, engaging Malayalam hook matching the opening shot.
-   - Use `[MM:SS - MM:SS]` timestamps for each spoken segment (never exceeding `{dur_str}`), preceded by a short one-line Malayalam scene tag `(ദൃശ്യം: ...)` describing what enters the frame at that exact start time.
-   - Keep each narration line concise (1–2 crisp sentences, ~2–2.5 words per second) so it never collides with the next visual's start timestamp.
+   - Use `[MM:SS - MM:SS]` timestamps for each spoken segment (never exceeding `{dur_str}`), preceded by a short one-line Malayalam scene tag `(ദൃശ്യം: ...)`.
+   - Keep each narration line concise (1–2 crisp sentences, ~2–2.5 words per second) so it fits inside its `[MM:SS - MM:SS]` window without colliding with the next segment.
    - Use natural, contemporary, spoken-friendly Malayalam—avoid stiff or bookish Sanskritized phrasing.
 4. Under `===SUBTITLES_SRT===`:
-   - Output valid `.srt` subtitle blocks (`00:MM:SS,000 --> 00:MM:SS,000`) matching the exact start and end timestamps of those spoken segments with clean Malayalam lines only.
+   - Output valid `.srt` subtitle blocks using standard `HH:MM:SS,mmm --> HH:MM:SS,mmm` format (for example `00:00:00,000 --> 00:00:07,000`, `00:00:08,000 --> 00:00:15,000`) matching the exact start and end timestamps of those spoken segments with clean Malayalam lines only.
 """
 
         raw_text = generate_with_retry(client, uploaded_file, prompt)
@@ -297,78 +297,103 @@ Strict Timing & Output Rules:
     return script_txt, srt_txt
 
 
-def _srt_time_to_seconds(ts: str) -> float:
-    match = re.match(r"(\d{2}):(\d{2}):(\d{2})[,.](\d{3})", ts.strip())
-    if not match:
-        return 0.0
-    h, m, s, ms = map(int, match.groups())
-    return h * 3600 + m * 60 + s + ms / 1000.0
+def _parse_any_timestamp(ts: str) -> float | None:
+    """Parse HH:MM:SS,mmm / MM:SS,mmm / HH:MM:SS / MM:SS into seconds."""
+    cleaned = ts.strip().replace(",", ".")
+    parts = cleaned.split(":")
+    try:
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + float(parts[1])
+        if len(parts) == 1:
+            return float(parts[0])
+    except ValueError:
+        return None
+    return None
 
 
-def _mmss_to_seconds(ts: str) -> float:
-    parts = [int(p) for p in ts.strip().split(":")]
-    if len(parts) == 3:
-        return parts[0] * 3600 + parts[1] * 60 + parts[2]
-    if len(parts) == 2:
-        return parts[0] * 60 + parts[1]
-    return float(parts[0])
+def _parse_from_srt(srt_txt: str, max_duration: float) -> list[dict]:
+    segments: list[dict] = []
+    if not srt_txt:
+        return segments
+
+    blocks = re.split(r"\n\s*\n", srt_txt.strip())
+    for block in blocks:
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        time_line_idx = next((i for i, ln in enumerate(lines) if "-->" in ln), None)
+        if time_line_idx is None:
+            continue
+        start_str, end_str = lines[time_line_idx].split("-->", 1)
+        start_sec = _parse_any_timestamp(start_str)
+        end_sec = _parse_any_timestamp(end_str)
+        if start_sec is None or end_sec is None:
+            continue
+        start_sec = max(0.0, start_sec)
+        end_sec = min(max_duration, end_sec)
+        text = " ".join(lines[time_line_idx + 1 :]).strip()
+        if text and start_sec < max_duration:
+            segments.append({"start": start_sec, "end": max(end_sec, start_sec + 1.0), "text": text})
+    return segments
+
+
+def _parse_from_txt(script_txt: str, max_duration: float) -> list[dict]:
+    segments: list[dict] = []
+    current_start = None
+    current_end = None
+    current_lines: list[str] = []
+    ts_pattern = re.compile(
+        r"^\[?(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?)\s*-\s*(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?)\]?"
+    )
+
+    for raw_line in script_txt.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("(ദൃശ്യം:") or line.startswith("**"):
+            continue
+        m = ts_pattern.match(line)
+        if m:
+            if current_start is not None and current_lines:
+                segments.append(
+                    {
+                        "start": current_start,
+                        "end": min(max_duration, current_end),
+                        "text": " ".join(current_lines).strip(),
+                    }
+                )
+            s_val = _parse_any_timestamp(m.group(1))
+            e_val = _parse_any_timestamp(m.group(2))
+            if s_val is not None and e_val is not None:
+                current_start = max(0.0, s_val)
+                current_end = e_val
+                remainder = ts_pattern.sub("", line).strip()
+                current_lines = [remainder] if remainder else []
+            else:
+                current_start = None
+        elif current_start is not None:
+            clean_line = re.sub(r"\(ദൃശ്യം:.*?\)", "", line).strip()
+            if clean_line:
+                current_lines.append(clean_line)
+
+    if current_start is not None and current_lines:
+        segments.append(
+            {
+                "start": current_start,
+                "end": min(max_duration, current_end),
+                "text": " ".join(current_lines).strip(),
+            }
+        )
+    return segments
 
 
 def parse_timed_segments(script_txt: str, srt_txt: str, max_duration: float) -> list[dict]:
-    """Parse timed narration segments (start, end, text) from SRT or TXT."""
-    segments: list[dict] = []
+    """Parse timed narration segments and guarantee strictly increasing non-zero timestamps."""
+    segments = _parse_from_srt(srt_txt, max_duration)
 
-    if srt_txt:
-        blocks = re.split(r"\n\s*\n", srt_txt.strip())
-        for block in blocks:
-            lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
-            time_line_idx = next((i for i, ln in enumerate(lines) if "-->" in ln), None)
-            if time_line_idx is None:
-                continue
-            start_str, end_str = lines[time_line_idx].split("-->", 1)
-            start_sec = max(0.0, _srt_time_to_seconds(start_str))
-            end_sec = min(max_duration, _srt_time_to_seconds(end_str))
-            text = " ".join(lines[time_line_idx + 1 :]).strip()
-            if text and start_sec < max_duration:
-                segments.append({"start": start_sec, "end": max(end_sec, start_sec + 1.0), "text": text})
-
-    if not segments:
-        current_start = None
-        current_end = None
-        current_lines: list[str] = []
-        ts_pattern = re.compile(r"^\[?(\d{1,2}:\d{2}(?::\d{2})?)\s*-\s*(\d{1,2}:\d{2}(?::\d{2})?)\]?")
-
-        for raw_line in script_txt.splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("(ദൃശ്യം:") or line.startswith("**"):
-                continue
-            m = ts_pattern.match(line)
-            if m:
-                if current_start is not None and current_lines:
-                    segments.append(
-                        {
-                            "start": current_start,
-                            "end": min(max_duration, current_end),
-                            "text": " ".join(current_lines).strip(),
-                        }
-                    )
-                current_start = max(0.0, _mmss_to_seconds(m.group(1)))
-                current_end = _mmss_to_seconds(m.group(2))
-                remainder = ts_pattern.sub("", line).strip()
-                current_lines = [remainder] if remainder else []
-            elif current_start is not None:
-                clean_line = re.sub(r"\(ദൃശ്യം:.*?\)", "", line).strip()
-                if clean_line:
-                    current_lines.append(clean_line)
-
-        if current_start is not None and current_lines:
-            segments.append(
-                {
-                    "start": current_start,
-                    "end": min(max_duration, current_end),
-                    "text": " ".join(current_lines).strip(),
-                }
-            )
+    # Fallback to script_txt if SRT timestamps failed or collapsed to 0.0
+    if len(segments) <= 1 or len({round(s["start"], 1) for s in segments}) <= 1:
+        txt_segments = _parse_from_txt(script_txt, max_duration)
+        if len(txt_segments) > 1 and len({round(s["start"], 1) for s in txt_segments}) > 1:
+            segments = txt_segments
 
     segments.sort(key=lambda s: s["start"])
     return segments
@@ -408,23 +433,33 @@ def build_time_synced_mp3(
     raw_clips = asyncio.run(_synthesize_all_segments(segments, voice, seg_dir))
 
     placed_clips: list[tuple[int, Path]] = []
+    prev_end_sec = 0.0
+
     try:
         for idx, (seg, raw_clip) in enumerate(zip(segments, raw_clips)):
             if not raw_clip.exists() or raw_clip.stat().st_size == 0:
                 continue
 
-            # Allow sentence to naturally finish before the next spoken segment starts
-            next_start = segments[idx + 1]["start"] if idx + 1 < len(segments) else video_duration
-            max_allowed = max(0.8, min(next_start - seg["start"] - 0.10, video_duration - seg["start"]))
+            # Guarantee this segment never starts before the previous segment finishes
+            effective_start = max(seg["start"], prev_end_sec)
+            if effective_start >= video_duration - 0.3:
+                break
+
+            next_start = (
+                max(segments[idx + 1]["start"], effective_start + 1.0)
+                if idx + 1 < len(segments)
+                else video_duration
+            )
+            max_allowed = max(0.8, min(next_start - effective_start - 0.15, video_duration - effective_start))
             if max_allowed <= 0.3:
                 continue
 
             actual_dur = get_media_duration(raw_clip)
             final_clip = raw_clip
 
-            # Gently speed up only if spoken audio would overlap the next segment's start
+            # Gently speed up if spoken audio would overlap the next segment's start
             if actual_dur > max_allowed:
-                speed = min(1.30, actual_dur / max_allowed)
+                speed = min(1.50, actual_dur / max_allowed)
                 fitted_clip = seg_dir / f"seg_{idx:03d}_fit.mp3"
                 subprocess.run(
                     [
@@ -441,8 +476,14 @@ def build_time_synced_mp3(
                     check=True,
                 )
                 final_clip = fitted_clip
+                actual_dur = get_media_duration(final_clip)
 
-            delay_ms = int(round(seg["start"] * 1000))
+            prev_end_sec = effective_start + actual_dur + 0.15
+            delay_ms = int(round(effective_start * 1000))
+            print(
+                f"  Segment {idx + 1:02d}: {effective_start:06.2f}s -> {effective_start + actual_dur:06.2f}s | {seg['text'][:45]}...",
+                flush=True,
+            )
             placed_clips.append((delay_ms, final_clip))
 
         if not placed_clips:
@@ -464,7 +505,7 @@ def build_time_synced_mp3(
 
         for i, (delay_ms, clip_path) in enumerate(placed_clips, start=1):
             ffmpeg_cmd.extend(["-i", str(clip_path)])
-            filter_parts.append(f"[{i}:a]aresample=24000,adelay={delay_ms}|{delay_ms}[a{i}]")
+            filter_parts.append(f"[{i}:a]aresample=24000,adelay={delay_ms}:all=1[a{i}]")
             mix_labels.append(f"[a{i}]")
 
         filter_complex = (
