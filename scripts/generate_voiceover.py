@@ -205,7 +205,7 @@ def generate_with_retry(client, uploaded_file, prompt: str, max_attempts: int = 
                 model="gemini-2.5-flash",
                 contents=[uploaded_file, prompt],
                 config=types.GenerateContentConfig(
-                    temperature=0.6,
+                    temperature=0.75,
                 ),
             )
             return response.text or ""
@@ -262,28 +262,34 @@ def generate_malayalam_script(
         if uploaded_file.state.name != "ACTIVE":
             raise RuntimeError(f"Gemini file processing failed with state: {uploaded_file.state.name}")
 
-        extra_section = f"\nAdditional creator notes/context: {extra_notes}" if extra_notes else ""
+        extra_section = f"\nCreator's Journey / Situation Notes: {extra_notes}" if extra_notes else ""
         dur_str = format_mm_ss(video_duration)
 
-        prompt = f"""Watch this entire video carefully (total duration: {dur_str}, i.e. {video_duration:.1f} seconds) and write a crisp, well-paced Malayalam voiceover script whose **start timestamps lock onto the exact second each visual appears on screen**.
+        prompt = f"""You are a charismatic, grounded Malayalam travel & lifestyle vlogger narrating your own personal experience—NOT an AI describing visuals on a screen.
+Watch this entire video from start to finish first (total duration: {dur_str}, i.e. {video_duration:.1f} seconds) so you understand the **full story, route, mood, time of day, weather, and journey context**, and then write a natural, engaging Malayalam vlog voiceover script.
 
 Style requested: {style}{extra_section}
 
-Strict Timing & Output Rules:
+Strict Storytelling & Timing Rules:
 1. Provide TWO clearly separated sections using the exact markers `===SCRIPT_TXT===` and `===SUBTITLES_SRT===`.
-2. **CRITICAL — EXACT VISUAL-ONSET SYNC (NO DELAYED COMMENTARY):**
-   - Every spoken line's start time `[MM:SS` MUST match the **exact second that specific visual/subject first appears on screen** (`0.0s` onset).
-   - **NEVER** start describing a visual 5–7 seconds late after the camera has already cut away to a different scene.
-   - Do NOT insert artificial mandatory silent gaps between lines. Only leave natural 1–3 second breathing pauses when nothing new happens.
-   - Ensure each spoken segment finishes cleanly before the next segment's start timestamp so two lines NEVER overlap.
-3. Under `===SCRIPT_TXT===`:
+2. **AUTHENTIC VLOG STORYTELLING (SHOW, DON'T JUST LABEL):**
+   - Speak in **first-person conversational Malayalam** as if talking directly to a close friend watching your vlog.
+   - **Understand the WHY and FEELING behind every scene:** Never merely name or report what is visible on screen.
+     - *Bad (robotic scene captioning):* "ഇപ്പോൾ നമ്മൾ ഒരു പെട്രോൾ പമ്പാണ് കാണുന്നത്. അടുത്തതായി റോഡിലൂടെ ഒരു ബസ് പോകുന്നു."
+     - *Good (real vlogger context):* "ദൂരയാത്രയല്ലേ, ചുരം കയറുന്നതിന് മുമ്പ് തന്നെ വണ്ടിയുടെ ടാങ്ക് ഒന്ന് ഫുൾ ആക്കുകയാണ്... ആലുവ വിട്ടപ്പോഴേക്കും റോഡിൽ നല്ല തിരക്കായി തുടങ്ങിയിട്ടുണ്ട്."
+   - **BANNED CLICHÉS:** NEVER use robotic visual-description phrases like `"ഇപ്പോൾ നമ്മൾ കാണുന്നത്"`, `"ഈ ദൃശ്യത്തിൽ"`, `"അടുത്തതായി കാണാം"`, `"വീഡിയോയിൽ കാണുന്നത് പോലെ"`, or `"സ്ക്രീനിൽ കാണാം"`.
+   - **Scene Bridging & Natural Flow:** Group rapid consecutive shots that belong to the same moment/beat into a single smooth narrative thought instead of choppy 2-second caption fragments. Connect one moment to the next naturally (anticipation, small observations, weather/ambience, humor, and occasional viewer engagement like `"ഒന്ന് കറങ്ങിയാലോ?"` or `"നിങ്ങൾ ഇതുവഴി പോയിട്ടുണ്ടോ?"`).
+   - Use warm, contemporary, everyday spoken Malayalam—avoid stiff, bookish, or overly Sanskritized phrasing.
+3. **EXACT VISUAL-ONSET SYNC:**
+   - Start each vlog beat at the **exact second that moment/visual begins on screen** (`0.0s` onset) so the narration feels tightly locked to the edit without lagging behind cuts.
+   - Leave natural 1–4 second breathing pauses during scenic/musical moments so the viewer can enjoy the visuals and ambient sound.
+   - Ensure each spoken line is concise (~2–2.5 words per second) and finishes cleanly before the next segment's start timestamp so segments never overlap.
+4. Under `===SCRIPT_TXT===`:
    - Cover the video smoothly from `00:00` to `{dur_str}`.
-   - Start at `00:00` with a warm, engaging Malayalam hook matching the opening shot.
-   - Use `[MM:SS - MM:SS]` timestamps for each spoken segment (never exceeding `{dur_str}`), preceded by a short one-line Malayalam scene tag `(ദൃശ്യം: ...)`.
-   - Keep each narration line concise (1–2 crisp sentences, ~2–2.5 words per second) so it fits inside its `[MM:SS - MM:SS]` window without colliding with the next segment.
-   - Use natural, contemporary, spoken-friendly Malayalam—avoid stiff or bookish Sanskritized phrasing.
-4. Under `===SUBTITLES_SRT===`:
-   - Output valid `.srt` subtitle blocks using standard `HH:MM:SS,mmm --> HH:MM:SS,mmm` format (for example `00:00:00,000 --> 00:00:07,000`, `00:00:08,000 --> 00:00:15,000`) matching EVERY SINGLE spoken segment from `===SCRIPT_TXT===` with clean Malayalam lines only.
+   - Start at `00:00` with a natural, welcoming vlog hook matching the opening mood.
+   - Use `[MM:SS - MM:SS]` timestamps for each spoken segment (never exceeding `{dur_str}`), preceded by a brief one-line Malayalam context note `(ദൃശ്യം: ...)`.
+5. Under `===SUBTITLES_SRT===`:
+   - Output valid `.srt` subtitle blocks using standard `HH:MM:SS,mmm --> HH:MM:SS,mmm` format (for example `00:00:00,000 --> 00:00:07,000`, `00:00:08,000 --> 00:00:15,000`) matching EVERY SINGLE spoken segment from `===SCRIPT_TXT===` with clean Malayalam lines only (no scene tags).
 """
 
         raw_text = generate_with_retry(client, uploaded_file, prompt)
