@@ -205,7 +205,7 @@ def generate_with_retry(client, uploaded_file, prompt: str, max_attempts: int = 
                 model="gemini-2.5-flash",
                 contents=[uploaded_file, prompt],
                 config=types.GenerateContentConfig(
-                    temperature=0.7,
+                    temperature=0.6,
                 ),
             )
             return response.text or ""
@@ -257,21 +257,25 @@ def generate_malayalam_script(
         extra_section = f"\nAdditional creator notes/context: {extra_notes}" if extra_notes else ""
         dur_str = format_mm_ss(video_duration)
 
-        prompt = f"""Watch this entire video (total duration: {dur_str}, i.e. {video_duration:.1f} seconds) and write a well-paced, engaging Malayalam voiceover script that covers the whole timeline smoothly with only brief natural pauses between segments.
+        prompt = f"""Watch this entire video carefully (total duration: {dur_str}, i.e. {video_duration:.1f} seconds) and write a crisp, well-paced Malayalam voiceover script whose **start timestamps lock onto the exact second each visual appears on screen**.
 
 Style requested: {style}{extra_section}
 
-Strict Output Requirements:
+Strict Timing & Output Rules:
 1. Provide TWO clearly separated sections using the exact markers `===SCRIPT_TXT===` and `===SUBTITLES_SRT===`.
-2. Under `===SCRIPT_TXT===`:
-   - Cover the entire video from start (`00:00`) to near the end (`{dur_str}`) in steady 8–15 second story segments.
-   - Keep silent gaps between segments **strictly short: ONLY 2 to 4 seconds** (for example, `00:12 - 00:15` silent pause). **NEVER leave long silent gaps of 8–25+ seconds** without voiceover.
-   - Start with a crisp, warm, conversational Malayalam hook suited to the opening mood.
-   - Use `[MM:SS - MM:SS]` timestamps for each spoken segment (never exceeding `{dur_str}`), preceded by a short one-line Malayalam scene tag `(ദൃശ്യം: ...)`.
-   - Keep each narration block concise and natural (1–2 crisp sentences, roughly 2–2.5 words per second of that segment's window) so it fits comfortably inside its `[MM:SS - MM:SS]` window without rushing.
+2. **CRITICAL — EXACT VISUAL-ONSET SYNC (NO DELAYED COMMENTARY):**
+   - Every spoken line's start time `[MM:SS` MUST match the **exact second that specific visual/subject first appears on screen** (`0.0s` onset).
+   - **NEVER** start describing a visual 5–7 seconds late after the camera has already cut away to a different scene (for example, never mention a petrol pump after the video has already moved on to a bus).
+   - Do NOT insert artificial mandatory silent gaps between lines. If a new visual/event appears immediately, start the next line right when it appears. Only leave natural 1–3 second breathing pauses when nothing new happens.
+   - It is completely fine if a spoken sentence slightly finishes 1–2 seconds into the next shot, as long as it **begins at the exact moment its subject appears**.
+3. Under `===SCRIPT_TXT===`:
+   - Cover the video smoothly from `00:00` to `{dur_str}`.
+   - Start at `00:00` with a warm, engaging Malayalam hook matching the opening shot.
+   - Use `[MM:SS - MM:SS]` timestamps for each spoken segment (never exceeding `{dur_str}`), preceded by a short one-line Malayalam scene tag `(ദൃശ്യം: ...)` describing what enters the frame at that exact start time.
+   - Keep each narration line concise (1–2 crisp sentences, ~2–2.5 words per second) so it never collides with the next visual's start timestamp.
    - Use natural, contemporary, spoken-friendly Malayalam—avoid stiff or bookish Sanskritized phrasing.
-3. Under `===SUBTITLES_SRT===`:
-   - Output valid `.srt` subtitle blocks (`00:MM:SS,000 --> 00:MM:SS,000`) matching the exact start and end timestamps of those spoken segments (with only short 2–4 second gaps between segments) with clean Malayalam lines only.
+4. Under `===SUBTITLES_SRT===`:
+   - Output valid `.srt` subtitle blocks (`00:MM:SS,000 --> 00:MM:SS,000`) matching the exact start and end timestamps of those spoken segments with clean Malayalam lines only.
 """
 
         raw_text = generate_with_retry(client, uploaded_file, prompt)
@@ -409,17 +413,18 @@ def build_time_synced_mp3(
             if not raw_clip.exists() or raw_clip.stat().st_size == 0:
                 continue
 
+            # Allow sentence to naturally finish before the next spoken segment starts
             next_start = segments[idx + 1]["start"] if idx + 1 < len(segments) else video_duration
-            max_allowed = max(0.8, min(next_start - seg["start"] - 0.15, video_duration - seg["start"]))
+            max_allowed = max(0.8, min(next_start - seg["start"] - 0.10, video_duration - seg["start"]))
             if max_allowed <= 0.3:
                 continue
 
             actual_dur = get_media_duration(raw_clip)
             final_clip = raw_clip
 
-            # Gently speed up only if spoken audio would spill over into the next segment's timestamp
+            # Gently speed up only if spoken audio would overlap the next segment's start
             if actual_dur > max_allowed:
-                speed = min(1.35, actual_dur / max_allowed)
+                speed = min(1.30, actual_dur / max_allowed)
                 fitted_clip = seg_dir / f"seg_{idx:03d}_fit.mp3"
                 subprocess.run(
                     [
@@ -443,7 +448,7 @@ def build_time_synced_mp3(
         if not placed_clips:
             return False
 
-        # Build silent base track of exact video duration + place each segment at its exact timestamp
+        # Build silent base track of exact video duration + place each segment at its exact onset timestamp
         ffmpeg_cmd = [
             "ffmpeg",
             "-y",
