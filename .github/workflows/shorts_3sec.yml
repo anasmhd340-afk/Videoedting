@@ -35,6 +35,45 @@ on:
           - natural
           - vibrant
           - none
+      bgm_start:
+        description: 'BGM Start Time in seconds (Default: 0)'
+        required: false
+        default: '0'
+        type: string
+      fill_mode:
+        description: 'Framing Mode for mismatched aspect ratio (crop / blur_bg / pad)'
+        required: true
+        default: 'crop'
+        type: choice
+        options:
+          - crop
+          - blur_bg
+          - pad
+      transition_style:
+        description: 'Transition between clips + smooth end fade-out'
+        required: true
+        default: 'fade'
+        type: choice
+        options:
+          - fade
+          - dissolve
+          - slideleft
+          - wipeleft
+          - none
+      hook_text:
+        description: 'Opening Hook Title for first 3 sec (Optional, supports Malayalam & English)'
+        required: false
+        default: ''
+        type: string
+      audio_mode:
+        description: 'Audio Mix Mode (ducking / bgm_only / original_only)'
+        required: true
+        default: 'ducking'
+        type: choice
+        options:
+          - ducking
+          - bgm_only
+          - original_only
 
 jobs:
   build-3sec-short:
@@ -46,16 +85,21 @@ jobs:
       - name: Install Dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
+          sudo apt-get install -y -qq ffmpeg fonts-noto-core fonts-lohit-mlym
           pip install -q gdown requests
 
       - name: Create 3-Sec Per Clip Highlight Short
         env:
-          DRIVE_LINK: ${{ github.event.inputs.drive_link }}
-          VIDEO_TITLE: ${{ github.event.inputs.video_title }}
+          DRIVE_LINK: ${{ [invalid URL]_link }}
+          VIDEO_TITLE: ${{ [invalid URL]_title }}
           CLIP_SECONDS: ${{ github.event.inputs.clip_seconds }}
           ASPECT_RATIO: ${{ github.event.inputs.aspect_ratio }}
           COLOR_GRADE: ${{ github.event.inputs.color_grade }}
+          BGM_START: ${{ github.event.inputs.bgm_start }}
+          FILL_MODE: ${{ github.event.inputs.fill_mode }}
+          TRANSITION_STYLE: ${{ github.event.inputs.transition_style }}
+          HOOK_TEXT: ${{ github.event.inputs.hook_text }}
+          AUDIO_MODE: ${{ [invalid URL]_mode }}
           GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
           GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
           GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
