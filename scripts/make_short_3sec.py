@@ -23,6 +23,9 @@ TRANSITION_STYLE = os.environ.get("TRANSITION_STYLE", "fade").strip().lower()
 HOOK_TEXT = os.environ.get("HOOK_TEXT", "").strip()
 AUDIO_MODE = os.environ.get("AUDIO_MODE", "ducking").strip().lower()
 
+VIDEO_EXTS = (".mp4", ".mov", ".mkv")
+AUDIO_EXTS = (".mp3", ".m4a", ".wav", ".aac", ".ogg", ".opus", ".flac", ".webm")
+
 ist = timezone(timedelta(hours=5, minutes=30))
 timestamp = datetime.now(ist).strftime("%Y%m%d_%H%M")
 FINAL_FILE = f"{SAFE_TITLE}_{timestamp}.mp4"
@@ -53,12 +56,34 @@ def get_info(path: str):
     return w, h, dur, has_aud
 
 
-def detect_beat_cut_durations(bgm_path: str, bgm_start: float, base_sec: float, num_clips: int):
-    """Detect musical onset/beat intervals from BGM using standard library wave energy analysis."""
+def prepare_bgm_wav(bgm_path: str, bgm_start: float, out_wav: str):
+    """Decode and trim BGM into a clean 44.1kHz stereo WAV so looping and mixing never fail."""
+    _, _, bgm_dur, _ = get_info(bgm_path)
+    actual_start = bgm_start
+    if bgm_dur > 0 and bgm_start >= max(0.0, bgm_dur - 1.0):
+        print(
+            f"⚠️ BGM_START ({bgm_start:.1f}s) പാട്ടിന്റെ ദൈർഘ്യത്തേക്കാൾ ({bgm_dur:.1f}s) കൂടുതലായതിനാൽ 0.0s മുതൽ തുടങ്ങുന്നു.",
+            flush=True,
+        )
+        actual_start = 0.0
+
+    cmd = ["ffmpeg", "-y"]
+    if actual_start > 0:
+        cmd.extend(["-ss", str(actual_start)])
+    cmd.extend(["-i", bgm_path, "-vn", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", out_wav])
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0 or not os.path.exists(out_wav) or os.path.getsize(out_wav) < 1024:
+        print(f"⚠️ BGM decode failed ({res.stderr[-300:]})", flush=True)
+        return None, actual_start
+    return out_wav, actual_start
+
+
+def detect_beat_cut_durations(bgm_wav: str, base_sec: float, num_clips: int):
+    """Detect musical onset/beat intervals from prepared BGM WAV using standard library wave energy analysis."""
     wav_path = "work/bgm_analysis.wav"
     res = subprocess.run(
         [
-            "ffmpeg", "-y", "-ss", str(max(0.0, bgm_start)), "-i", bgm_path,
+            "ffmpeg", "-y", "-i", bgm_wav,
             "-vn", "-ac", "1", "-ar", "11025", "-t", "180", wav_path,
         ],
         capture_output=True,
@@ -293,7 +318,7 @@ def merge_clips(parts: list, transition_style: str, out_path: str):
             res = subprocess.run(cmd, capture_output=True, text=True)
             if res.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 1024:
                 return
-            print("⚠️ xfade ട്രാൻസിഷൻ പരാജയപ്പെട്ടു, സാധാരണ concat ഉപയോഗിക്കുന്നു...", flush=True)
+            print(f"⚠️ xfade ട്രാൻസിഷൻ പരാജയപ്പെട്ടു ({res.stderr[-200:]}), സാധാരണ concat ഉപയോഗിക്കുന്നു...", flush=True)
 
     with open("work/list.txt", "w", encoding="utf-8") as f:
         for p in parts:
@@ -343,31 +368,30 @@ def main():
     print(f"📥 Google Drive-ൽ നിന്ന് ഫയലുകൾ ഡൗൺലോഡ് ചെയ്യുന്നു ({SAFE_TITLE})...", flush=True)
     os.system(f'gdown --folder "{DRIVE_LINK}" -O raw --continue')
 
-    clips = sorted(
-        [
-            c
-            for c in glob.glob("raw/**/*.*", recursive=True)
-            if c.lower().endswith((".mp4", ".mov", ".mkv"))
-            and not os.path.basename(c).startswith(SAFE_TITLE)
-            and not os.path.basename(c).startswith("Edited_Vlog")
-        ]
-    )
-    bgm = sorted(
-        [
-            f
-            for f in glob.glob("raw/**/*.*", recursive=True)
-            if f.lower().endswith((".mp3", ".m4a", ".wav"))
-        ]
-    )
-    lut_files = glob.glob("raw/**/*.cube", recursive=True)
-    watermark_files = sorted(
-        [
-            f
-            for f in glob.glob("raw/**/*.*", recursive=True)
-            if os.path.basename(f).lower() in ("watermark.png", "logo.png")
-        ]
-    )
+    all_files = sorted(glob.glob("raw/**/*.*", recursive=True))
+    clips = [
+        c
+        for c in all_files
+        if c.lower().endswith(VIDEO_EXTS)
+        and not os.path.basename(c).startswith(SAFE_TITLE)
+        and not os.path.basename(c).startswith("Edited_Vlog")
+    ]
+    bgm = [f for f in all_files if f.lower().endswith(AUDIO_EXTS)]
+    lut_files = [f for f in all_files if f.lower().endswith(".cube")]
+    watermark_files = [
+        f for f in all_files if os.path.basename(f).lower() in ("watermark.png", "logo.png")
+    ]
     watermark_path = watermark_files[0] if watermark_files else None
+
+    print(
+        f"📂 കണ്ടെത്തിയ ഫയലുകൾ: {len(clips)} വീഡിയോ, {len(bgm)} ഓഡിയോ/BGM, {len(lut_files)} LUT",
+        flush=True,
+    )
+    if bgm:
+        print(f"🎵 BGM ഫയൽ: {os.path.basename(bgm[0])} (Audio Mode: {AUDIO_MODE})", flush=True)
+    else:
+        other_files = [os.path.basename(f) for f in all_files if not f.lower().endswith(VIDEO_EXTS)]
+        print(f"⚠️ BGM ഓഡിയോ ഫയൽ കണ്ടെത്തിയില്ല! മറ്റ് ഫയലുകൾ: {other_files}", flush=True)
 
     if not clips:
         raise FileNotFoundError("No videos downloaded! Check Drive folder link and permissions.")
@@ -387,11 +411,16 @@ def main():
         first_info = valid_items[0][1]
         W, H = (1080, 1920) if first_info[1] > first_info[0] else (1920, 1080)
 
-    # Determine per-clip target durations (BGM Beat-Sync when BGM is used)
-    use_bgm = bool(bgm) and AUDIO_MODE != "original_only"
-    if use_bgm:
-        print(f"🥁 BGM Beat-Sync പരിശോധിക്കുന്നു (Start: {BGM_START:.1f}s)...", flush=True)
-        cut_durations = detect_beat_cut_durations(bgm[0], BGM_START, CLIP_SECONDS, len(valid_items))
+    # Prepare clean BGM WAV if BGM is available and not original_only
+    bgm_wav = None
+    actual_bgm_start = BGM_START
+    if bgm and AUDIO_MODE != "original_only":
+        bgm_wav, actual_bgm_start = prepare_bgm_wav(bgm[0], BGM_START, "work/bgm_ready.wav")
+
+    # Determine per-clip target durations (BGM Beat-Sync when BGM is ready)
+    if bgm_wav:
+        print(f"🥁 BGM Beat-Sync പരിശോധിക്കുന്നു (Start: {actual_bgm_start:.1f}s)...", flush=True)
+        cut_durations = detect_beat_cut_durations(bgm_wav, CLIP_SECONDS, len(valid_items))
     else:
         cut_durations = [CLIP_SECONDS] * len(valid_items)
 
@@ -463,17 +492,14 @@ def main():
     _, _, total_dur, _ = get_info("work/merged.mp4")
     enable_fade_out = total_dur > 2.5
 
-    # Final pass: Hook Text + Watermark + End Video/Audio Fade-out + Audio Mode (ducking / bgm_only / original_only)
+    # Final pass: Hook Text + Watermark + End Video/Audio Fade-out + Balanced Audio Mode
     cmd = ["ffmpeg", "-y", "-i", "work/merged.mp4"]
     next_idx = 1
     bgm_idx = None
     wm_idx = None
 
-    if use_bgm:
-        cmd.extend(["-stream_loop", "-1"])
-        if BGM_START > 0:
-            cmd.extend(["-ss", str(BGM_START)])
-        cmd.extend(["-i", bgm[0]])
+    if bgm_wav:
+        cmd.extend(["-stream_loop", "-1", "-i", bgm_wav])
         bgm_idx = next_idx
         next_idx += 1
 
@@ -511,25 +537,28 @@ def main():
 
     a_fade = f",afade=t=out:st={max(0.0, total_dur - 1.2):.2f}:d=1.2" if enable_fade_out else ""
     if bgm_idx is not None and AUDIO_MODE == "bgm_only":
-        print(f"🎵 BGM Only മോഡ് ({os.path.basename(bgm[0])}, Start: {BGM_START:.1f}s)...", flush=True)
+        print(f"🎵 BGM Only മോഡ് ({os.path.basename(bgm[0])}, Start: {actual_bgm_start:.1f}s)...", flush=True)
         fc_parts.append(
-            f"[{bgm_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.85,"
+            f"[{bgm_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.90,"
             f"loudnorm=I=-16:TP=-1.5:LRA=11{a_fade}[afinal]"
         )
         a_cur = "[afinal]"
     elif bgm_idx is not None:
         print(
-            f"🎵 Smart Audio Ducking ഉപയോഗിച്ച് BGM ചേർക്കുന്നു ({os.path.basename(bgm[0])}, Start: {BGM_START:.1f}s)...",
+            f"🎵 Balanced Smart Ducking ഉപയോഗിച്ച് BGM ചേർക്കുന്നു ({os.path.basename(bgm[0])}, Start: {actual_bgm_start:.1f}s)...",
             flush=True,
         )
-        fc_parts.append(f"[{bgm_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.25[bg]")
+        fc_parts.append(f"[{bgm_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.45[bg]")
         fc_parts.append("[0:a]asplit=2[orig][sc]")
-        fc_parts.append("[bg][sc]sidechaincompress=threshold=0.035:ratio=6:attack=150:release=800[bg_ducked]")
-        fc_parts.append(f"[orig][bg_ducked]amix=inputs=2:duration=first:dropout_transition=2{a_fade}[afinal]")
+        fc_parts.append("[bg][sc]sidechaincompress=threshold=0.08:ratio=3:attack=120:release=600[bg_ducked]")
+        fc_parts.append(
+            f"[orig][bg_ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+            f"alimiter=limit=0.95{a_fade}[afinal]"
+        )
         a_cur = "[afinal]"
     else:
-        if AUDIO_MODE == "bgm_only" and not bgm:
-            print("⚠️ BGM ഫയൽ ഫോൾഡറിൽ ഇല്ലാത്തതിനാൽ ഒറിജിനൽ ഓഡിയോ ഉപയോഗിക്കുന്നു.", flush=True)
+        if AUDIO_MODE == "bgm_only" and not bgm_wav:
+            print("⚠️ BGM ഫയൽ ലഭ്യമല്ലാത്തതിനാൽ ഒറിജിനൽ ഓഡിയോ ഉപയോഗിക്കുന്നു.", flush=True)
         elif AUDIO_MODE == "original_only":
             print("🔊 Original Audio Only മോഡ് ഉപയോഗിക്കുന്നു.", flush=True)
         if enable_fade_out:
@@ -553,8 +582,29 @@ def main():
 
         final_res = subprocess.run(cmd, capture_output=True, text=True)
         if final_res.returncode != 0 or not os.path.exists(FINAL_FILE) or os.path.getsize(FINAL_FILE) < 1024:
-            print(f"⚠️ Final polish pass failed ({final_res.stderr[-300:]}); saving merged video.", flush=True)
-            shutil.move("work/merged.mp4", FINAL_FILE)
+            print(f"⚠️ Final polish pass failed:\n{final_res.stderr[-600:]}", flush=True)
+            # Safe fallback: preserve BGM audio even if visual overlay failed
+            if bgm_wav:
+                print("🔁 BGM മാത്രം ചേർത്ത് fallback ശ്രമിക്കുന്നു...", flush=True)
+                fb_af = (
+                    f"[1:a]volume=0.85{a_fade}[aout]"
+                    if AUDIO_MODE == "bgm_only"
+                    else f"[1:a]volume=0.40[bg];[0:a][bg]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95{a_fade}[aout]"
+                )
+                fb_res = subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-i", "work/merged.mp4", "-stream_loop", "-1", "-i", bgm_wav,
+                        "-filter_complex", fb_af, "-map", "0:v", "-map", "[aout]",
+                        "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-t", f"{total_dur:.3f}", "-shortest", FINAL_FILE,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                if fb_res.returncode != 0 or not os.path.exists(FINAL_FILE):
+                    print(f"⚠️ BGM fallback failed:\n{fb_res.stderr[-400:]}", flush=True)
+                    shutil.move("work/merged.mp4", FINAL_FILE)
+            else:
+                shutil.move("work/merged.mp4", FINAL_FILE)
     else:
         shutil.move("work/merged.mp4", FINAL_FILE)
 
