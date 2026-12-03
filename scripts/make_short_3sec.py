@@ -278,14 +278,14 @@ def run_encode(
                 "ffmpeg", "-y", "-ss", str(st), "-t", str(cd), "-i", clip_path,
                 "-filter_complex", v_filter, "-map", "[vout]", "-map", "0:a:0",
                 "-af", af_str, "-r", "30",
-                "-c:v", "libx264", "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-maxrate", "6500k", "-bufsize", "13000k", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", out_path,
             ]
         else:
             cmd = [
                 "ffmpeg", "-y", "-ss", str(st), "-t", str(cd), "-i", clip_path,
                 "-vf", v_filter, "-af", af_str, "-r", "30",
-                "-c:v", "libx264", "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-maxrate", "6500k", "-bufsize", "13000k", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", out_path,
             ]
     else:
@@ -294,7 +294,7 @@ def run_encode(
                 "ffmpeg", "-y", "-ss", str(st), "-t", str(cd), "-i", clip_path,
                 "-f", "lavfi", "-t", str(cd), "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
                 "-filter_complex", v_filter, "-map", "[vout]", "-map", "1:a:0", "-r", "30",
-                "-c:v", "libx264", "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-maxrate", "6500k", "-bufsize", "13000k", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", out_path,
             ]
         else:
@@ -302,7 +302,7 @@ def run_encode(
                 "ffmpeg", "-y", "-ss", str(st), "-t", str(cd), "-i", clip_path,
                 "-f", "lavfi", "-t", str(cd), "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
                 "-vf", v_filter, "-map", "0:v:0", "-map", "1:a:0", "-r", "30",
-                "-c:v", "libx264", "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-maxrate", "6500k", "-bufsize", "13000k", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", out_path,
             ]
     return subprocess.run(cmd, capture_output=True, text=True)
@@ -344,7 +344,7 @@ def merge_clips(parts: list, transition_style: str, out_path: str):
                 [
                     "-filter_complex", fc,
                     "-map", cur_v, "-map", cur_a,
-                    "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
+                    "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-maxrate", "6500k", "-bufsize", "13000k", "-pix_fmt", "yuv420p",
                     "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
                     out_path,
                 ]
@@ -520,7 +520,7 @@ def main():
     _, _, total_dur, _ = get_info("work/merged.mp4")
     enable_fades = total_dur > 2.5
 
-    # Final pass: Hook Text + Watermark + Smooth Intro/Outro Fades + 10% Video / Full BGM Audio Mix
+    # Final pass: Hook Text + Watermark + Smooth Intro/Outro Fades + 10% Video / Full BGM Audio Mix + Bitrate Cap
     cmd = ["ffmpeg", "-y", "-i", "work/merged.mp4"]
     next_idx = 1
     bgm_idx = None
@@ -608,14 +608,17 @@ def main():
         cmd.extend(["-filter_complex", ";".join(fc_parts)])
         cmd.extend(["-map", v_cur if need_v_reencode else "0:v", "-map", a_cur])
         if need_v_reencode:
-            cmd.extend(["-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p"])
+            cmd.extend([
+                "-c:v", "libx264", "-preset", "medium", "-crf", "24",
+                "-maxrate", "5500k", "-bufsize", "11000k", "-pix_fmt", "yuv420p",
+            ])
         else:
             cmd.extend(["-c:v", "copy"])
         if a_cur != "0:a":
             cmd.extend(["-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k"])
         else:
             cmd.extend(["-c:a", "copy"])
-        cmd.extend(["-t", f"{total_dur:.3f}", "-shortest", FINAL_FILE])
+        cmd.extend(["-movflags", "+faststart", "-t", f"{total_dur:.3f}", "-shortest", FINAL_FILE])
 
         final_res = subprocess.run(cmd, capture_output=True, text=True)
         if final_res.returncode != 0 or not os.path.exists(FINAL_FILE) or os.path.getsize(FINAL_FILE) < 1024:
@@ -631,7 +634,8 @@ def main():
                     [
                         "ffmpeg", "-y", "-i", "work/merged.mp4", "-stream_loop", "-1", "-i", bgm_wav,
                         "-filter_complex", fb_af, "-map", "0:v", "-map", "[aout]",
-                        "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-t", f"{total_dur:.3f}", "-shortest", FINAL_FILE,
+                        "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+                        "-t", f"{total_dur:.3f}", "-shortest", FINAL_FILE,
                     ],
                     capture_output=True,
                     text=True,
@@ -643,6 +647,9 @@ def main():
                 shutil.move("work/merged.mp4", FINAL_FILE)
     else:
         shutil.move("work/merged.mp4", FINAL_FILE)
+
+    size_mb = os.path.getsize(FINAL_FILE) / (1024 * 1024)
+    print(f"📦 ഫൈനൽ വീഡിയോ സൈസ്: {size_mb:.1f} MB ({total_dur:.1f}s)", flush=True)
 
     # Google Drive Upload
     cid = os.environ.get("GDRIVE_CLIENT_ID")
