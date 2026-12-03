@@ -201,19 +201,53 @@ def pick_smart_window(clip_path: str, duration: float, seg_len: float) -> float:
 
 
 def build_video_filter(W: int, H: int, fill_mode: str, post_filter: str):
-    """Return (is_complex, filter_str) for crop, blur_bg, or pad framing modes."""
+    """Return (is_complex, filter_str) for crop, blur_bg, or pad framing modes with Lanczos scaling."""
     suffix = f",{post_filter}" if post_filter else ""
     if fill_mode == "crop":
-        return False, f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps=30,format=yuv420p{suffix}"
+        return (
+            False,
+            f"scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos,crop={W}:{H},setsar=1,fps=30,format=yuv420p{suffix}",
+        )
     if fill_mode == "blur_bg":
         fc = (
             f"[0:v]split=2[bg_in][fg_in];"
-            f"[bg_in]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=25:5[bg];"
-            f"[fg_in]scale={W}:{H}:force_original_aspect_ratio=decrease[fg];"
+            f"[bg_in]scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos,crop={W}:{H},boxblur=25:5[bg];"
+            f"[fg_in]scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos[fg];"
             f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p{suffix}[vout]"
         )
         return True, fc
-    return False, f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p{suffix}"
+    return (
+        False,
+        f"scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p{suffix}",
+    )
+
+
+def build_color_filter(color_grade: str, lut_files: list, is_heavy_upscale: bool) -> str:
+    """Build denoise + auto-exposure + color grade filter tuned to prevent grain on upscaled clips."""
+    if is_heavy_upscale:
+        # Landscape -> Vertical crop upscales ~1.78x: denoise cleanly and avoid lifting shadow noise
+        denoise = "hqdn3d=3.2:2.4:5.5:4.0"
+        auto_wb_exp = "normalize=independence=0:strength=0.18:smoothing=15"
+        crisp_sharp = "unsharp=3:3:0.20:3:3:0.0"
+    else:
+        denoise = "hqdn3d=1.4:1.0:2.5:2.0"
+        auto_wb_exp = "normalize=independence=0:strength=0.28:smoothing=15"
+        crisp_sharp = "unsharp=3:3:0.35:3:3:0.0"
+
+    if lut_files:
+        return f"{denoise},{auto_wb_exp},lut3d=file='{lut_files[0]}':interp=trilinear,eq=contrast=1.05:saturation=1.08,{crisp_sharp}"
+
+    presets = {
+        "cinematic": (
+            f"{denoise},{auto_wb_exp},"
+            "colorbalance=rs=-0.03:gs=0.02:bs=0.05:rh=0.04:gh=0.02:bh=-0.03,"
+            f"eq=contrast=1.08:saturation=1.18:gamma=1.01,{crisp_sharp},vignette=PI/5"
+        ),
+        "natural": f"{denoise},{auto_wb_exp},eq=contrast=1.04:saturation=1.06,{crisp_sharp}",
+        "vibrant": f"{denoise},{auto_wb_exp},eq=contrast=1.10:saturation=1.26,{crisp_sharp}",
+        "none": f"{denoise},{auto_wb_exp}",
+    }
+    return presets.get(color_grade, presets["cinematic"])
 
 
 def run_encode(
@@ -424,36 +458,24 @@ def main():
     else:
         cut_durations = [CLIP_SECONDS] * len(valid_items)
 
-    # Punchy Auto-Exposure & White Balance + Sharpening + Color Grade
-    auto_wb_exp = "normalize=independence=0:strength=0.30:smoothing=15"
-    crisp_sharp = "unsharp=5:5:0.55:5:5:0.0"
-    presets = {
-        "cinematic": (
-            f"{auto_wb_exp},"
-            "colorbalance=rs=-0.03:gs=0.02:bs=0.05:rh=0.05:gh=0.02:bh=-0.03,"
-            f"eq=contrast=1.10:saturation=1.20:gamma=1.02,{crisp_sharp},vignette=PI/5"
-        ),
-        "natural": f"{auto_wb_exp},eq=contrast=1.05:saturation=1.08,{crisp_sharp}",
-        "vibrant": f"{auto_wb_exp},eq=contrast=1.12:saturation=1.30,{crisp_sharp}",
-        "none": auto_wb_exp,
-    }
-    default_color = presets.get(COLOR_GRADE, presets["cinematic"])
-
     if lut_files:
-        print(f"🎨 Auto-Exposure + Custom LUT: {os.path.basename(lut_files[0])}", flush=True)
-        color_filter = f"{auto_wb_exp},lut3d=file='{lut_files[0]}':interp=trilinear,eq=contrast=1.06:saturation=1.10,{crisp_sharp}"
+        print(f"🎨 Denoise + Custom LUT: {os.path.basename(lut_files[0])} | Framing: {FILL_MODE}", flush=True)
     else:
-        print(f"🎨 Auto-Exposure & White Balance + Preset: {COLOR_GRADE} | Framing: {FILL_MODE}", flush=True)
-        color_filter = default_color
+        print(f"🎨 Denoise + Preset: {COLOR_GRADE} | Framing: {FILL_MODE}", flush=True)
 
     parts, idx_p = [], 0
     for (c, info), target_cd in zip(valid_items, cut_durations):
-        _, _, d, has_audio = info
+        orig_w, orig_h, d, has_audio = info
         cname = os.path.basename(c)
 
         cd = min(d, target_cd)
         st = pick_smart_window(c, d, cd)
-        print(f"✂️ [{cname}] ({d:.1f}s) -> Smart Pick: {st:.2f}s മുതൽ {cd:.2f}s എടുക്കുന്നു", flush=True)
+        is_heavy_upscale = (FILL_MODE == "crop") and (orig_w > orig_h and H > W)
+        upscale_note = " (Landscape->Vertical Denoise ON)" if is_heavy_upscale else ""
+        print(f"✂️ [{cname}] ({d:.1f}s) -> Smart Pick: {st:.2f}s മുതൽ {cd:.2f}s എടുക്കുന്നു{upscale_note}", flush=True)
+
+        color_filter = build_color_filter(COLOR_GRADE, lut_files, is_heavy_upscale)
+        stab_zoom = 2 if is_heavy_upscale else 4
 
         trf, out = f"work/t_{idx_p}.trf", f"work/p_{idx_p:04d}.mp4"
         det_mode = "crop" if FILL_MODE == "crop" else "pad"
@@ -470,14 +492,15 @@ def main():
         )
 
         if det.returncode == 0 and os.path.exists(trf):
-            post_primary = f"vidstabtransform=input={trf}:smoothing=14:zoom=4,{color_filter}"
+            post_primary = f"vidstabtransform=input={trf}:smoothing=14:zoom={stab_zoom},{color_filter}"
         else:
             post_primary = color_filter
 
         is_complex, vf_primary = build_video_filter(W, H, FILL_MODE, post_primary)
         res = run_encode(c, st, cd, is_complex, vf_primary, has_audio, True, out)
         if res.returncode != 0 or not os.path.exists(out) or os.path.getsize(out) < 1024:
-            is_c_safe, vf_safe = build_video_filter(W, H, FILL_MODE, "eq=contrast=1.05:saturation=1.10")
+            safe_post = "hqdn3d=2.5:2.0:4.0:3.0,eq=contrast=1.05:saturation=1.10"
+            is_c_safe, vf_safe = build_video_filter(W, H, FILL_MODE, safe_post)
             res = run_encode(c, st, cd, is_c_safe, vf_safe, has_audio, False, out)
 
         if res.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 1024:
