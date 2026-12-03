@@ -200,10 +200,22 @@ def pick_smart_window(clip_path: str, duration: float, seg_len: float) -> float:
     return best_st
 
 
-def build_video_filter(W: int, H: int, fill_mode: str, post_filter: str):
-    """Return (is_complex, filter_str) for crop, blur_bg, or pad framing modes with Lanczos scaling."""
+def build_video_filter(W: int, H: int, fill_mode: str, post_filter: str, is_landscape_to_vertical: bool = False):
+    """Return (is_complex, filter_str) with Anti-Double-Zoom for landscape->vertical clips."""
     suffix = f",{post_filter}" if post_filter else ""
     if fill_mode == "crop":
+        if is_landscape_to_vertical:
+            # Cap zoom at 1.15x max (instead of 1.78x) to prevent double-zoom on already zoomed shots,
+            # filling the remaining vertical canvas with a subtly darkened blurred background.
+            gentle_w = int(round((W * 1.15) / 2.0) * 2)
+            fc = (
+                f"[0:v]split=2[bg_in][fg_in];"
+                f"[bg_in]scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos,"
+                f"crop={W}:{H},boxblur=28:5,eq=brightness=-0.08[bg];"
+                f"[fg_in]scale={gentle_w}:-2:flags=lanczos,crop={W}:min(ih\\,{H})[fg];"
+                f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p{suffix}[vout]"
+            )
+            return True, fc
         return (
             False,
             f"scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos,crop={W}:{H},setsar=1,fps=30,format=yuv420p{suffix}",
@@ -211,7 +223,8 @@ def build_video_filter(W: int, H: int, fill_mode: str, post_filter: str):
     if fill_mode == "blur_bg":
         fc = (
             f"[0:v]split=2[bg_in][fg_in];"
-            f"[bg_in]scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos,crop={W}:{H},boxblur=25:5[bg];"
+            f"[bg_in]scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={W}:{H},boxblur=28:5,eq=brightness=-0.08[bg];"
             f"[fg_in]scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos[fg];"
             f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p{suffix}[vout]"
         )
@@ -222,13 +235,12 @@ def build_video_filter(W: int, H: int, fill_mode: str, post_filter: str):
     )
 
 
-def build_color_filter(color_grade: str, lut_files: list, is_heavy_upscale: bool) -> str:
-    """Build denoise + auto-exposure + color grade filter tuned to prevent grain on upscaled clips."""
-    if is_heavy_upscale:
-        # Landscape -> Vertical crop upscales ~1.78x: denoise cleanly and avoid lifting shadow noise
-        denoise = "hqdn3d=3.2:2.4:5.5:4.0"
-        auto_wb_exp = "normalize=independence=0:strength=0.18:smoothing=15"
-        crisp_sharp = "unsharp=3:3:0.20:3:3:0.0"
+def build_color_filter(color_grade: str, lut_files: list, is_landscape_to_vertical: bool) -> str:
+    """Build denoise + auto-exposure + color grade filter tuned to keep clips crisp without grain."""
+    if is_landscape_to_vertical:
+        denoise = "hqdn3d=2.2:1.8:4.0:3.0"
+        auto_wb_exp = "normalize=independence=0:strength=0.22:smoothing=15"
+        crisp_sharp = "unsharp=3:3:0.25:3:3:0.0"
     else:
         denoise = "hqdn3d=1.4:1.0:2.5:2.0"
         auto_wb_exp = "normalize=independence=0:strength=0.28:smoothing=15"
@@ -278,14 +290,14 @@ def run_encode(
                 "ffmpeg", "-y", "-ss", str(st), "-t", str(cd), "-i", clip_path,
                 "-filter_complex", v_filter, "-map", "[vout]", "-map", "0:a:0",
                 "-af", af_str, "-r", "30",
-                "-c:v", "libx264", "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-maxrate", "6500k", "-bufsize", "13000k", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", out_path,
             ]
         else:
             cmd = [
                 "ffmpeg", "-y", "-ss", str(st), "-t", str(cd), "-i", clip_path,
                 "-vf", v_filter, "-af", af_str, "-r", "30",
-                "-c:v", "libx264", "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-maxrate", "6500k", "-bufsize", "13000k", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", out_path,
             ]
     else:
@@ -294,7 +306,7 @@ def run_encode(
                 "ffmpeg", "-y", "-ss", str(st), "-t", str(cd), "-i", clip_path,
                 "-f", "lavfi", "-t", str(cd), "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
                 "-filter_complex", v_filter, "-map", "[vout]", "-map", "1:a:0", "-r", "30",
-                "-c:v", "libx264", "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-maxrate", "6500k", "-bufsize", "13000k", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", out_path,
             ]
         else:
@@ -302,7 +314,7 @@ def run_encode(
                 "ffmpeg", "-y", "-ss", str(st), "-t", str(cd), "-i", clip_path,
                 "-f", "lavfi", "-t", str(cd), "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
                 "-vf", v_filter, "-map", "0:v:0", "-map", "1:a:0", "-r", "30",
-                "-c:v", "libx264", "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-maxrate", "6500k", "-bufsize", "13000k", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", out_path,
             ]
     return subprocess.run(cmd, capture_output=True, text=True)
@@ -344,7 +356,7 @@ def merge_clips(parts: list, transition_style: str, out_path: str):
                 [
                     "-filter_complex", fc,
                     "-map", cur_v, "-map", cur_a,
-                    "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
+                    "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-maxrate", "6500k", "-bufsize", "13000k", "-pix_fmt", "yuv420p",
                     "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
                     out_path,
                 ]
@@ -470,16 +482,16 @@ def main():
 
         cd = min(d, target_cd)
         st = pick_smart_window(c, d, cd)
-        is_heavy_upscale = (FILL_MODE == "crop") and (orig_w > orig_h and H > W)
-        upscale_note = " (Landscape->Vertical Denoise ON)" if is_heavy_upscale else ""
-        print(f"✂️ [{cname}] ({d:.1f}s) -> Smart Pick: {st:.2f}s മുതൽ {cd:.2f}s എടുക്കുന്നു{upscale_note}", flush=True)
+        is_landscape_to_vertical = (orig_w > orig_h) and (H > W)
+        mode_note = " (Anti-Double-Zoom Active)" if is_landscape_to_vertical and FILL_MODE == "crop" else ""
+        print(f"✂️ [{cname}] ({d:.1f}s) -> Smart Pick: {st:.2f}s മുതൽ {cd:.2f}s എടുക്കുന്നു{mode_note}", flush=True)
 
-        color_filter = build_color_filter(COLOR_GRADE, lut_files, is_heavy_upscale)
-        stab_zoom = 2 if is_heavy_upscale else 4
+        color_filter = build_color_filter(COLOR_GRADE, lut_files, is_landscape_to_vertical)
+        stab_opts = "smoothing=14:zoom=0:optzoom=0" if is_landscape_to_vertical else "smoothing=14:zoom=3"
 
         trf, out = f"work/t_{idx_p}.trf", f"work/p_{idx_p:04d}.mp4"
-        det_mode = "crop" if FILL_MODE == "crop" else "pad"
-        _, sp_det = build_video_filter(W, H, det_mode, "")
+        det_mode = "pad" if is_landscape_to_vertical else ("crop" if FILL_MODE == "crop" else "pad")
+        _, sp_det = build_video_filter(W, H, det_mode, "", is_landscape_to_vertical=False)
 
         det = subprocess.run(
             [
@@ -492,15 +504,15 @@ def main():
         )
 
         if det.returncode == 0 and os.path.exists(trf):
-            post_primary = f"vidstabtransform=input={trf}:smoothing=14:zoom={stab_zoom},{color_filter}"
+            post_primary = f"vidstabtransform=input={trf}:{stab_opts},{color_filter}"
         else:
             post_primary = color_filter
 
-        is_complex, vf_primary = build_video_filter(W, H, FILL_MODE, post_primary)
+        is_complex, vf_primary = build_video_filter(W, H, FILL_MODE, post_primary, is_landscape_to_vertical)
         res = run_encode(c, st, cd, is_complex, vf_primary, has_audio, True, out)
         if res.returncode != 0 or not os.path.exists(out) or os.path.getsize(out) < 1024:
-            safe_post = "hqdn3d=2.5:2.0:4.0:3.0,eq=contrast=1.05:saturation=1.10"
-            is_c_safe, vf_safe = build_video_filter(W, H, FILL_MODE, safe_post)
+            safe_post = "hqdn3d=2.0:1.5:3.5:2.5,eq=contrast=1.05:saturation=1.10"
+            is_c_safe, vf_safe = build_video_filter(W, H, FILL_MODE, safe_post, is_landscape_to_vertical)
             res = run_encode(c, st, cd, is_c_safe, vf_safe, has_audio, False, out)
 
         if res.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 1024:
@@ -520,7 +532,7 @@ def main():
     _, _, total_dur, _ = get_info("work/merged.mp4")
     enable_fades = total_dur > 2.5
 
-    # Final pass: Hook Text + Watermark + Smooth Intro/Outro Fades + 10% Video / Full BGM Audio Mix
+    # Final pass: Hook Text + Watermark + Smooth Intro/Outro Fades + 10% Video / Full BGM Audio Mix + Bitrate Cap
     cmd = ["ffmpeg", "-y", "-i", "work/merged.mp4"]
     next_idx = 1
     bgm_idx = None
@@ -608,14 +620,17 @@ def main():
         cmd.extend(["-filter_complex", ";".join(fc_parts)])
         cmd.extend(["-map", v_cur if need_v_reencode else "0:v", "-map", a_cur])
         if need_v_reencode:
-            cmd.extend(["-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p"])
+            cmd.extend([
+                "-c:v", "libx264", "-preset", "medium", "-crf", "24",
+                "-maxrate", "5500k", "-bufsize", "11000k", "-pix_fmt", "yuv420p",
+            ])
         else:
             cmd.extend(["-c:v", "copy"])
         if a_cur != "0:a":
             cmd.extend(["-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k"])
         else:
             cmd.extend(["-c:a", "copy"])
-        cmd.extend(["-t", f"{total_dur:.3f}", "-shortest", FINAL_FILE])
+        cmd.extend(["-movflags", "+faststart", "-t", f"{total_dur:.3f}", "-shortest", FINAL_FILE])
 
         final_res = subprocess.run(cmd, capture_output=True, text=True)
         if final_res.returncode != 0 or not os.path.exists(FINAL_FILE) or os.path.getsize(FINAL_FILE) < 1024:
@@ -631,7 +646,8 @@ def main():
                     [
                         "ffmpeg", "-y", "-i", "work/merged.mp4", "-stream_loop", "-1", "-i", bgm_wav,
                         "-filter_complex", fb_af, "-map", "0:v", "-map", "[aout]",
-                        "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-t", f"{total_dur:.3f}", "-shortest", FINAL_FILE,
+                        "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+                        "-t", f"{total_dur:.3f}", "-shortest", FINAL_FILE,
                     ],
                     capture_output=True,
                     text=True,
@@ -643,6 +659,9 @@ def main():
                 shutil.move("work/merged.mp4", FINAL_FILE)
     else:
         shutil.move("work/merged.mp4", FINAL_FILE)
+
+    size_mb = os.path.getsize(FINAL_FILE) / (1024 * 1024)
+    print(f"📦 ഫൈനൽ വീഡിയോ സൈസ്: {size_mb:.1f} MB ({total_dur:.1f}s)", flush=True)
 
     # Google Drive Upload
     cid = os.environ.get("GDRIVE_CLIENT_ID")
