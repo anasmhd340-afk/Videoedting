@@ -90,16 +90,16 @@ jobs:
 
       - name: Create 3-Sec Per Clip Highlight Short
         env:
-          DRIVE_LINK: ${{ [invalid URL]_link }}
-          VIDEO_TITLE: ${{ [invalid URL]_title }}
-          CLIP_SECONDS: ${{ github.event.inputs.clip_seconds }}
-          ASPECT_RATIO: ${{ github.event.inputs.aspect_ratio }}
-          COLOR_GRADE: ${{ github.event.inputs.color_grade }}
-          BGM_START: ${{ github.event.inputs.bgm_start }}
-          FILL_MODE: ${{ github.event.inputs.fill_mode }}
-          TRANSITION_STYLE: ${{ github.event.inputs.transition_style }}
-          HOOK_TEXT: ${{ github.event.inputs.hook_text }}
-          AUDIO_MODE: ${{ [invalid URL]_mode }}
+          DRIVE_LINK: ${{ inputs['drive_link'] }}
+          VIDEO_TITLE: ${{ inputs['video_title'] }}
+          CLIP_SECONDS: ${{ inputs['clip_seconds'] }}
+          ASPECT_RATIO: ${{ inputs['aspect_ratio'] }}
+          COLOR_GRADE: ${{ inputs['color_grade'] }}
+          BGM_START: ${{ inputs['bgm_start'] }}
+          FILL_MODE: ${{ inputs['fill_mode'] }}
+          TRANSITION_STYLE: ${{ inputs['transition_style'] }}
+          HOOK_TEXT: ${{ inputs['hook_text'] }}
+          AUDIO_MODE: ${{ inputs['audio_mode'] }}
           GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
           GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
           GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
