@@ -280,10 +280,10 @@ Strict Storytelling & Timing Rules:
    - **BANNED CLICHÉS:** NEVER use robotic visual-description phrases like `"ഇപ്പോൾ നമ്മൾ കാണുന്നത്"`, `"ഈ ദൃശ്യത്തിൽ"`, `"അടുത്തതായി കാണാം"`, `"വീഡിയോയിൽ കാണുന്നത് പോലെ"`, or `"സ്ക്രീനിൽ കാണാം"`.
    - **Scene Bridging & Natural Flow:** Group rapid consecutive shots that belong to the same moment/beat into a single smooth narrative thought instead of choppy 2-second caption fragments. Connect one moment to the next naturally (anticipation, small observations, weather/ambience, humor, and occasional viewer engagement like `"ഒന്ന് കറങ്ങിയാലോ?"` or `"നിങ്ങൾ ഇതുവഴി പോയിട്ടുണ്ടോ?"`).
    - Use warm, contemporary, everyday spoken Malayalam—avoid stiff, bookish, or overly Sanskritized phrasing.
-3. **EXACT VISUAL-ONSET SYNC:**
+3. **EXACT VISUAL-ONSET SYNC & UNIFORM PACE:**
    - Start each vlog beat at the **exact second that moment/visual begins on screen** (`0.0s` onset) so the narration feels tightly locked to the edit without lagging behind cuts.
    - Leave natural 1–4 second breathing pauses during scenic/musical moments so the viewer can enjoy the visuals and ambient sound.
-   - Ensure each spoken line is concise (~2–2.5 words per second) and finishes cleanly before the next segment's start timestamp so segments never overlap.
+   - Keep every spoken segment concise and evenly paced (~2 words per second, matching its `[MM:SS - MM:SS]` window) so all lines flow at a steady, natural rhythm without rushing.
 4. Under `===SCRIPT_TXT===`:
    - Cover the video smoothly from `00:00` to `{dur_str}`.
    - Start at `00:00` with a natural, welcoming vlog hook matching the opening mood.
@@ -455,7 +455,8 @@ async def _synthesize_segment_with_retry(
         try:
             if out_mp3.exists():
                 out_mp3.unlink()
-            communicate = edge_tts.Communicate(text=text, voice=voice)
+            # Keep speaking rate strictly uniform (+0%) across all segments
+            communicate = edge_tts.Communicate(text=text, voice=voice, rate="+0%")
             await communicate.save(str(out_mp3))
             if out_mp3.exists() and out_mp3.stat().st_size > 0:
                 return True
@@ -492,7 +493,7 @@ def build_time_synced_mp3(
         return False
 
     print(
-        f"Synthesizing {len(segments)} timed Malayalam voiceover segments ({voice}) to match {video_duration:.2f}s video...",
+        f"Synthesizing {len(segments)} timed Malayalam voiceover segments ({voice}) at uniform 1.0x speed...",
         flush=True,
     )
     seg_dir = TEMP_DIR / "tts_segments"
@@ -509,7 +510,8 @@ def build_time_synced_mp3(
             if raw_clip is None or not raw_clip.exists() or raw_clip.stat().st_size == 0:
                 continue
 
-            target_start = max(seg["start"], cursor_sec)
+            # Start at exact onset timestamp unless the previous sentence is still finishing
+            target_start = max(seg["start"], cursor_sec + (0.15 if spoken_count > 0 else 0.0))
             if target_start >= video_duration - 0.25:
                 break
 
@@ -536,23 +538,8 @@ def build_time_synced_mp3(
                 concat_entries.append(f"file '{gap_wav.resolve().as_posix()}'")
                 cursor_sec += gap_sec
 
-            next_start = (
-                max(segments[idx + 1]["start"], cursor_sec + 1.0)
-                if idx + 1 < len(segments)
-                else video_duration
-            )
-            max_allowed = max(0.8, min(next_start - cursor_sec - 0.10, video_duration - cursor_sec))
-            if max_allowed <= 0.25:
-                continue
-
-            raw_dur = get_media_duration(raw_clip)
             seg_wav = seg_dir / f"seg_{idx:03d}.wav"
-            audio_filters = ["aresample=24000"]
-
-            if raw_dur > max_allowed:
-                speed = min(1.50, raw_dur / max_allowed)
-                audio_filters.append(f"atempo={speed:.4f}")
-
+            # Preserve natural 1.0x speaking pace without atempo speed-up/slow-down
             subprocess.run(
                 [
                     "ffmpeg",
@@ -566,7 +553,7 @@ def build_time_synced_mp3(
                     "-ar",
                     "24000",
                     "-filter:a",
-                    ",".join(audio_filters),
+                    "aresample=24000",
                     "-c:a",
                     "pcm_s16le",
                     str(seg_wav),
@@ -599,7 +586,7 @@ def build_time_synced_mp3(
 
             concat_entries.append(f"file '{seg_wav.resolve().as_posix()}'")
             print(
-                f"  Segment {idx + 1:02d}: {cursor_sec:06.2f}s -> {cursor_sec + actual_dur:06.2f}s | {seg['text'][:45]}...",
+                f"  Segment {idx + 1:02d}: {cursor_sec:06.2f}s -> {cursor_sec + actual_dur:06.2f}s (1.0x) | {seg['text'][:45]}...",
                 flush=True,
             )
             cursor_sec += actual_dur
