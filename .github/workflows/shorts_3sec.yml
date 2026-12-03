@@ -1,0 +1,62 @@
+name: 3-Sec Highlight Short Maker
+
+on:
+  workflow_dispatch:
+    inputs:
+      drive_link:
+        description: 'Google Drive Folder Link'
+        required: true
+        type: string
+      video_title:
+        description: 'Output Short Name (Example: Munnar_Short)'
+        required: true
+        default: 'Highlight_Short'
+        type: string
+      clip_seconds:
+        description: 'Seconds to take from each video clip (Default: 3)'
+        required: true
+        default: '3'
+        type: string
+      aspect_ratio:
+        description: 'Video Orientation (9:16 Vertical Short or Auto)'
+        required: true
+        default: 'vertical'
+        type: choice
+        options:
+          - vertical
+          - auto
+      color_grade:
+        description: 'Color Style (Auto-uses .cube LUT if present in folder)'
+        required: true
+        default: 'cinematic'
+        type: choice
+        options:
+          - cinematic
+          - natural
+          - vibrant
+          - none
+
+jobs:
+  build-3sec-short:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -q gdown requests
+
+      - name: Create 3-Sec Per Clip Highlight Short
+        env:
+          DRIVE_LINK: ${{ github.event.inputs.drive_link }}
+          VIDEO_TITLE: ${{ github.event.inputs.video_title }}
+          CLIP_SECONDS: ${{ github.event.inputs.clip_seconds }}
+          ASPECT_RATIO: ${{ github.event.inputs.aspect_ratio }}
+          COLOR_GRADE: ${{ github.event.inputs.color_grade }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+        run: python3 scripts/make_short_3sec.py
