@@ -1,9 +1,12 @@
 import glob
 import json
+import math
 import os
 import re
 import shutil
+import struct
 import subprocess
+import wave
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -14,6 +17,7 @@ SAFE_TITLE = re.sub(r"[^a-zA-Z0-9_-]", "_", RAW_TITLE) or "Highlight_Short"
 CLIP_SECONDS = float(os.environ.get("CLIP_SECONDS", "3") or "3")
 ASPECT_RATIO = os.environ.get("ASPECT_RATIO", "vertical").strip()
 COLOR_GRADE = os.environ.get("COLOR_GRADE", "cinematic").strip()
+BGM_START = float(os.environ.get("BGM_START", "0") or "0")
 
 ist = timezone(timedelta(hours=5, minutes=30))
 timestamp = datetime.now(ist).strftime("%Y%m%d_%H%M")
@@ -43,6 +47,132 @@ def get_info(path: str):
             has_aud = True
     dur = float(data.get("format", {}).get("duration", 0.0))
     return w, h, dur, has_aud
+
+
+def detect_beat_cut_durations(bgm_path: str, bgm_start: float, base_sec: float, num_clips: int):
+    """Detect musical onset/beat intervals from BGM using standard library wave energy analysis."""
+    wav_path = "work/bgm_analysis.wav"
+    res = subprocess.run(
+        [
+            "ffmpeg", "-y", "-ss", str(max(0.0, bgm_start)), "-i", bgm_path,
+            "-vn", "-ac", "1", "-ar", "11025", "-t", "180", wav_path,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0 or not os.path.exists(wav_path):
+        return [base_sec] * num_clips
+
+    try:
+        with wave.open(wav_path, "rb") as wf:
+            sr = wf.getframerate()
+            n_frames = wf.getnframes()
+            raw = wf.readframes(n_frames)
+        samples = struct.unpack(f"<{len(raw) // 2}h", raw)
+        if not samples:
+            return [base_sec] * num_clips
+
+        # Compute short-time RMS energy in 50ms windows
+        hop = max(1, int(sr * 0.05))
+        energies = []
+        for idx in range(0, len(samples) - hop, hop):
+            chunk = samples[idx : idx + hop]
+            rms = math.sqrt(sum(x * x for x in chunk) / hop)
+            energies.append(rms)
+
+        if len(energies) < 20:
+            return [base_sec] * num_clips
+
+        # Detect strong beat peaks relative to local 1.0s average
+        win = 20
+        beat_times = [0.0]
+        for i in range(1, len(energies) - 1):
+            lo = max(0, i - win)
+            hi = min(len(energies), i + win)
+            local_avg = sum(energies[lo:hi]) / max(1, hi - lo)
+            if (
+                energies[i] > local_avg * 1.32
+                and energies[i] >= energies[i - 1]
+                and energies[i] > energies[i + 1]
+            ):
+                t = i * 0.05
+                if t - beat_times[-1] >= 0.35:
+                    beat_times.append(t)
+
+        if len(beat_times) < 4:
+            return [base_sec] * num_clips
+
+        min_len = max(1.6, base_sec * 0.7)
+        max_len = max(2.4, base_sec * 1.35)
+        durations = []
+        cur_t = 0.0
+        for _ in range(num_clips):
+            target_t = cur_t + base_sec
+            candidates = [bt for bt in beat_times if (cur_t + min_len) <= bt <= (cur_t + max_len)]
+            if candidates:
+                next_t = min(candidates, key=lambda bt: abs(bt - target_t))
+            else:
+                next_t = target_t
+            durations.append(round(next_t - cur_t, 2))
+            cur_t = next_t
+        return durations
+    except Exception:
+        return [base_sec] * num_clips
+
+
+def pick_smart_window(clip_path: str, duration: float, seg_len: float) -> float:
+    """Pick the clearest, steadiest, well-lit segment using FFmpeg signalstats + motion delta."""
+    if duration <= seg_len + 0.8:
+        return 0.0
+
+    # Sample up to 5 candidate windows across the clip (avoiding very first/last 0.4s)
+    usable_start = 0.4 if duration > seg_len + 1.2 else 0.0
+    usable_end = max(usable_start, duration - seg_len - 0.3)
+    if usable_end <= usable_start:
+        return max(0.0, (duration - seg_len) / 2.0)
+
+    n_candidates = min(5, max(2, int((usable_end - usable_start) / 1.5) + 1))
+    step = (usable_end - usable_start) / max(1, n_candidates - 1)
+    candidates = [round(usable_start + i * step, 2) for i in range(n_candidates)]
+
+    best_st = max(0.0, (duration - seg_len) / 2.0)
+    best_score = -1e9
+
+    for st in candidates:
+        res = subprocess.run(
+            [
+                "ffmpeg", "-y", "-ss", str(st), "-t", str(min(seg_len, 2.0)), "-i", clip_path,
+                "-vf", "scale=160:-2,fps=4,signalstats,metadata=print:file=-",
+                "-f", "null", "-",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            continue
+
+        yavg_vals = [float(m.group(1)) for m in re.finditer(r"lavfi\.signalstats\.YAVG=([0-9.]+)", res.stdout)]
+        ydif_vals = [float(m.group(1)) for m in re.finditer(r"lavfi\.signalstats\.YDIF=([0-9.]+)", res.stdout)]
+        sat_vals = [float(m.group(1)) for m in re.finditer(r"lavfi\.signalstats\.SATAVG=([0-9.]+)", res.stdout)]
+
+        if not yavg_vals:
+            continue
+
+        avg_y = sum(yavg_vals) / len(yavg_vals)
+        avg_dif = sum(ydif_vals) / len(ydif_vals) if ydif_vals else 5.0
+        avg_sat = sum(sat_vals) / len(sat_vals) if sat_vals else 30.0
+
+        # Ideal brightness near luma 125 (penalize under/overexposed), moderate motion (not blurry shake), rich color
+        exposure_score = -abs(avg_y - 125.0) * 0.8
+        motion_score = -abs(avg_dif - 6.0) * 1.5
+        color_score = min(avg_sat, 80.0) * 0.25
+        score = exposure_score + motion_score + color_score
+
+        if score > best_score:
+            best_score = score
+            best_st = st
+
+    return best_st
 
 
 def run_encode(clip_path: str, st: float, cd: float, vf_str: str, has_audio: bool, smart_audio: bool, out_path: str):
@@ -102,11 +232,27 @@ def main():
     if not clips:
         raise FileNotFoundError("No videos downloaded! Check Drive folder link and permissions.")
 
-    infos = [get_info(c) for c in clips]
+    valid_items = []
+    for c in clips:
+        info = get_info(c)
+        if info[2] > 0.4:
+            valid_items.append((c, info))
+
+    if not valid_items:
+        raise RuntimeError("No valid video clips with sufficient duration found!")
+
     if ASPECT_RATIO == "vertical":
         W, H = (1080, 1920)
     else:
-        W, H = (1080, 1920) if infos[0][1] > infos[0][0] else (1920, 1080)
+        first_info = valid_items[0][1]
+        W, H = (1080, 1920) if first_info[1] > first_info[0] else (1920, 1080)
+
+    # Determine per-clip target durations (BGM Beat-Sync if BGM exists)
+    if bgm:
+        print(f"🥁 BGM Beat-Sync പരിശോധിക്കുന്നു (Start: {BGM_START:.1f}s)...", flush=True)
+        cut_durations = detect_beat_cut_durations(bgm[0], BGM_START, CLIP_SECONDS, len(valid_items))
+    else:
+        cut_durations = [CLIP_SECONDS] * len(valid_items)
 
     # Auto-Exposure & White Balance + Color Grade
     auto_wb_exp = "normalize=independence=0:strength=0.30:smoothing=15"
@@ -126,15 +272,13 @@ def main():
         color_filter = default_color
 
     parts, idx_p = [], 0
-    for c, info in zip(clips, infos):
+    for (c, info), target_cd in zip(valid_items, cut_durations):
         _, _, d, has_audio = info
         cname = os.path.basename(c)
-        if d <= 0.4:
-            continue
 
-        cd = min(d, CLIP_SECONDS)
-        st = max(0.0, (d - cd) / 2.0) if d > (cd + 1.0) else 0.0
-        print(f"✂️ [{cname}] ({d:.1f}s) -> {st:.2f}s മുതൽ {cd:.2f}s എടുക്കുന്നു", flush=True)
+        cd = min(d, target_cd)
+        st = pick_smart_window(c, d, cd)
+        print(f"✂️ [{cname}] ({d:.1f}s) -> Smart Pick: {st:.2f}s മുതൽ {cd:.2f}s എടുക്കുന്നു", flush=True)
 
         trf, out = f"work/t_{idx_p}.trf", f"work/p_{idx_p:04d}.mp4"
         sp = f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,format=yuv420p"
@@ -168,9 +312,9 @@ def main():
             print(f"⚠️ Segment {idx_p} skipped.", flush=True)
 
     if not parts:
-        raise RuntimeError("No valid 3-second video segments were rendered!")
+        raise RuntimeError("No valid video segments were rendered!")
 
-    print(f"✅ ആകെ {len(parts)} ക്ലിപ്പുകളിൽ നിന്നുള്ള 3-സെക്കൻഡ് കട്ടുകൾ കൂട്ടിച്ചേർക്കുന്നു...", flush=True)
+    print(f"✅ ആകെ {len(parts)} ക്ലിപ്പുകളിൽ നിന്നുള്ള ഹൈലൈറ്റ് കട്ടുകൾ കൂട്ടിച്ചേർക്കുന്നു...", flush=True)
     with open("work/list.txt", "w", encoding="utf-8") as f:
         for p in parts:
             f.write(f"file '{os.path.abspath(p)}'\n")
@@ -183,24 +327,29 @@ def main():
     if merge_res.returncode != 0:
         raise RuntimeError(f"Merge failed: {merge_res.stderr}")
 
-    # Smart BGM Ducking
+    # Smart BGM Ducking with Custom BGM Start Time
     if bgm:
-        print(f"🎵 Smart Audio Ducking ഉപയോഗിച്ച് BGM ചേർക്കുന്നു ({os.path.basename(bgm[0])})...", flush=True)
+        print(
+            f"🎵 Smart Audio Ducking ഉപയോഗിച്ച് BGM ചേർക്കുന്നു ({os.path.basename(bgm[0])}, Start: {BGM_START:.1f}s)...",
+            flush=True,
+        )
         duck_filter = (
             "[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.25[bg];"
             "[0:a]asplit=2[orig][sc];"
             "[bg][sc]sidechaincompress=threshold=0.035:ratio=6:attack=150:release=800[bg_ducked];"
             "[orig][bg_ducked]amix=inputs=2:duration=first:dropout_transition=2[aout]"
         )
-        bgm_res = subprocess.run(
+        bgm_cmd = ["ffmpeg", "-y", "-i", "work/merged.mp4", "-stream_loop", "-1"]
+        if BGM_START > 0:
+            bgm_cmd.extend(["-ss", str(BGM_START)])
+        bgm_cmd.extend(
             [
-                "ffmpeg", "-y", "-i", "work/merged.mp4", "-stream_loop", "-1", "-i", bgm[0],
+                "-i", bgm[0],
                 "-filter_complex", duck_filter,
                 "-map", "0:v", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-shortest", FINAL_FILE,
-            ],
-            capture_output=True,
-            text=True,
+            ]
         )
+        bgm_res = subprocess.run(bgm_cmd, capture_output=True, text=True)
         if bgm_res.returncode != 0:
             shutil.move("work/merged.mp4", FINAL_FILE)
     else:
