@@ -15,9 +15,13 @@ DRIVE_LINK = os.environ.get("DRIVE_LINK", "").strip()
 RAW_TITLE = os.environ.get("VIDEO_TITLE", "Highlight_Short").strip()
 SAFE_TITLE = re.sub(r"[^a-zA-Z0-9_-]", "_", RAW_TITLE) or "Highlight_Short"
 CLIP_SECONDS = float(os.environ.get("CLIP_SECONDS", "3") or "3")
-ASPECT_RATIO = os.environ.get("ASPECT_RATIO", "vertical").strip()
-COLOR_GRADE = os.environ.get("COLOR_GRADE", "cinematic").strip()
+ASPECT_RATIO = os.environ.get("ASPECT_RATIO", "vertical").strip().lower()
+COLOR_GRADE = os.environ.get("COLOR_GRADE", "cinematic").strip().lower()
 BGM_START = float(os.environ.get("BGM_START", "0") or "0")
+FILL_MODE = os.environ.get("FILL_MODE", "crop").strip().lower()
+TRANSITION_STYLE = os.environ.get("TRANSITION_STYLE", "fade").strip().lower()
+HOOK_TEXT = os.environ.get("HOOK_TEXT", "").strip()
+AUDIO_MODE = os.environ.get("AUDIO_MODE", "ducking").strip().lower()
 
 ist = timezone(timedelta(hours=5, minutes=30))
 timestamp = datetime.now(ist).strftime("%Y%m%d_%H%M")
@@ -72,7 +76,6 @@ def detect_beat_cut_durations(bgm_path: str, bgm_start: float, base_sec: float, 
         if not samples:
             return [base_sec] * num_clips
 
-        # Compute short-time RMS energy in 50ms windows
         hop = max(1, int(sr * 0.05))
         energies = []
         for idx in range(0, len(samples) - hop, hop):
@@ -83,7 +86,6 @@ def detect_beat_cut_durations(bgm_path: str, bgm_start: float, base_sec: float, 
         if len(energies) < 20:
             return [base_sec] * num_clips
 
-        # Detect strong beat peaks relative to local 1.0s average
         win = 20
         beat_times = [0.0]
         for i in range(1, len(energies) - 1):
@@ -125,7 +127,6 @@ def pick_smart_window(clip_path: str, duration: float, seg_len: float) -> float:
     if duration <= seg_len + 0.8:
         return 0.0
 
-    # Sample up to 5 candidate windows across the clip (avoiding very first/last 0.4s)
     usable_start = 0.4 if duration > seg_len + 1.2 else 0.0
     usable_end = max(usable_start, duration - seg_len - 0.3)
     if usable_end <= usable_start:
@@ -162,7 +163,6 @@ def pick_smart_window(clip_path: str, duration: float, seg_len: float) -> float:
         avg_dif = sum(ydif_vals) / len(ydif_vals) if ydif_vals else 5.0
         avg_sat = sum(sat_vals) / len(sat_vals) if sat_vals else 30.0
 
-        # Ideal brightness near luma 125 (penalize under/overexposed), moderate motion (not blurry shake), rich color
         exposure_score = -abs(avg_y - 125.0) * 0.8
         motion_score = -abs(avg_dif - 6.0) * 1.5
         color_score = min(avg_sat, 80.0) * 0.25
@@ -175,9 +175,35 @@ def pick_smart_window(clip_path: str, duration: float, seg_len: float) -> float:
     return best_st
 
 
-def run_encode(clip_path: str, st: float, cd: float, vf_str: str, has_audio: bool, smart_audio: bool, out_path: str):
+def build_video_filter(W: int, H: int, fill_mode: str, post_filter: str):
+    """Return (is_complex, filter_str) for crop, blur_bg, or pad framing modes."""
+    suffix = f",{post_filter}" if post_filter else ""
+    if fill_mode == "crop":
+        return False, f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps=30,format=yuv420p{suffix}"
+    if fill_mode == "blur_bg":
+        fc = (
+            f"[0:v]split=2[bg_in][fg_in];"
+            f"[bg_in]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=25:5[bg];"
+            f"[fg_in]scale={W}:{H}:force_original_aspect_ratio=decrease[fg];"
+            f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p{suffix}[vout]"
+        )
+        return True, fc
+    return False, f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p{suffix}"
+
+
+def run_encode(
+    clip_path: str,
+    st: float,
+    cd: float,
+    is_complex: bool,
+    v_filter: str,
+    has_audio: bool,
+    smart_audio: bool,
+    out_path: str,
+):
     if os.path.exists(out_path):
         os.remove(out_path)
+
     if has_audio:
         if smart_audio:
             af_str = (
@@ -187,21 +213,127 @@ def run_encode(clip_path: str, st: float, cd: float, vf_str: str, has_audio: boo
             )
         else:
             af_str = "highpass=f=160,volume=0.85"
-        cmd = [
-            "ffmpeg", "-y", "-ss", str(st), "-t", str(cd), "-i", clip_path,
-            "-vf", vf_str, "-af", af_str, "-r", "30",
-            "-c:v", "libx264", "-preset", "fast", "-crf", "25", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "112k", "-shortest", out_path,
-        ]
+
+        if is_complex:
+            cmd = [
+                "ffmpeg", "-y", "-ss", str(st), "-t", str(cd), "-i", clip_path,
+                "-filter_complex", v_filter, "-map", "[vout]", "-map", "0:a:0",
+                "-af", af_str, "-r", "30",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "24", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "112k", "-shortest", out_path,
+            ]
+        else:
+            cmd = [
+                "ffmpeg", "-y", "-ss", str(st), "-t", str(cd), "-i", clip_path,
+                "-vf", v_filter, "-af", af_str, "-r", "30",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "24", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "112k", "-shortest", out_path,
+            ]
     else:
-        cmd = [
-            "ffmpeg", "-y", "-ss", str(st), "-t", str(cd), "-i", clip_path,
-            "-f", "lavfi", "-t", str(cd), "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
-            "-vf", vf_str, "-map", "0:v:0", "-map", "1:a:0", "-r", "30",
-            "-c:v", "libx264", "-preset", "fast", "-crf", "25", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "112k", "-shortest", out_path,
-        ]
+        if is_complex:
+            cmd = [
+                "ffmpeg", "-y", "-ss", str(st), "-t", str(cd), "-i", clip_path,
+                "-f", "lavfi", "-t", str(cd), "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+                "-filter_complex", v_filter, "-map", "[vout]", "-map", "1:a:0", "-r", "30",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "24", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "112k", "-shortest", out_path,
+            ]
+        else:
+            cmd = [
+                "ffmpeg", "-y", "-ss", str(st), "-t", str(cd), "-i", clip_path,
+                "-f", "lavfi", "-t", str(cd), "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+                "-vf", v_filter, "-map", "0:v:0", "-map", "1:a:0", "-r", "30",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "24", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "112k", "-shortest", out_path,
+            ]
     return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def merge_clips(parts: list, transition_style: str, out_path: str):
+    """Merge encoded clips using xfade/acrossfade transitions or fast concat."""
+    valid_transitions = {"fade", "dissolve", "slideleft", "wipeleft"}
+    if transition_style in valid_transitions and len(parts) > 1:
+        durs = [get_info(p)[2] for p in parts]
+        min_d = min(durs)
+        td = round(min(0.35, max(0.15, min_d * 0.25)), 3)
+        if min_d > td * 2.1:
+            print(f"✨ '{transition_style}' ട്രാൻസിഷൻ ({td}s) ഉപയോഗിച്ച് ക്ലിപ്പുകൾ കൂട്ടിച്ചേർക്കുന്നു...", flush=True)
+            cmd = ["ffmpeg", "-y"]
+            for p in parts:
+                cmd.extend(["-i", p])
+
+            v_filters = []
+            a_filters = []
+            cur_v = "[0:v]"
+            cur_a = "[0:a]"
+            cum_dur = durs[0]
+
+            for i in range(1, len(parts)):
+                offset = max(0.0, round(cum_dur - td, 3))
+                next_v = f"[v{i}]"
+                next_a = f"[a{i}]"
+                v_filters.append(
+                    f"{cur_v}[{i}:v]xfade=transition={transition_style}:duration={td}:offset={offset:.3f}{next_v}"
+                )
+                a_filters.append(f"{cur_a}[{i}:a]acrossfade=d={td}:c1=tri:c2=tri{next_a}")
+                cur_v = next_v
+                cur_a = next_a
+                cum_dur = offset + durs[i]
+
+            fc = ";".join(v_filters + a_filters)
+            cmd.extend(
+                [
+                    "-filter_complex", fc,
+                    "-map", cur_v, "-map", cur_a,
+                    "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
+                    out_path,
+                ]
+            )
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 1024:
+                return
+            print("⚠️ xfade ട്രാൻസിഷൻ പരാജയപ്പെട്ടു, സാധാരണ concat ഉപയോഗിക്കുന്നു...", flush=True)
+
+    with open("work/list.txt", "w", encoding="utf-8") as f:
+        for p in parts:
+            f.write(f"file '{os.path.abspath(p)}'\n")
+
+    merge_res = subprocess.run(
+        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "work/list.txt", "-c", "copy", out_path],
+        capture_output=True,
+        text=True,
+    )
+    if merge_res.returncode != 0:
+        raise RuntimeError(f"Merge failed: {merge_res.stderr}")
+
+
+def write_hook_ass(hook_text: str, W: int, H: int, total_dur: float, ass_path: str):
+    """Generate an ASS subtitle file for opening hook text (supports Malayalam & English via libass)."""
+    safe_text = hook_text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}").replace("\n", "\\N")
+    end_sec = min(3.2, max(1.2, total_dur - 0.3))
+    end_ts = f"0:00:{end_sec:05.2f}"
+    font_size = int(W * 0.062) if H >= W else int(H * 0.062)
+    margin_v = int(H * 0.14)
+    margin_lr = int(W * 0.07)
+
+    ass_content = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {W}
+PlayResY: {H}
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Hook,Noto Sans Malayalam,{font_size},&H00FFFFFF,&H000000FF,&H00000000,&H90000000,-1,0,0,0,100,100,0,0,1,4,2,8,{margin_lr},{margin_lr},{margin_v},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.20,{end_ts},Hook,,0,0,0,,{{\\fad(250,350)}}{safe_text}
+"""
+    with open(ass_path, "w", encoding="utf-8") as f:
+        f.write(ass_content)
 
 
 def main():
@@ -228,6 +360,14 @@ def main():
         ]
     )
     lut_files = glob.glob("raw/**/*.cube", recursive=True)
+    watermark_files = sorted(
+        [
+            f
+            for f in glob.glob("raw/**/*.*", recursive=True)
+            if os.path.basename(f).lower() in ("watermark.png", "logo.png")
+        ]
+    )
+    watermark_path = watermark_files[0] if watermark_files else None
 
     if not clips:
         raise FileNotFoundError("No videos downloaded! Check Drive folder link and permissions.")
@@ -247,8 +387,9 @@ def main():
         first_info = valid_items[0][1]
         W, H = (1080, 1920) if first_info[1] > first_info[0] else (1920, 1080)
 
-    # Determine per-clip target durations (BGM Beat-Sync if BGM exists)
-    if bgm:
+    # Determine per-clip target durations (BGM Beat-Sync when BGM is used)
+    use_bgm = bool(bgm) and AUDIO_MODE != "original_only"
+    if use_bgm:
         print(f"🥁 BGM Beat-Sync പരിശോധിക്കുന്നു (Start: {BGM_START:.1f}s)...", flush=True)
         cut_durations = detect_beat_cut_durations(bgm[0], BGM_START, CLIP_SECONDS, len(valid_items))
     else:
@@ -268,7 +409,7 @@ def main():
         print(f"🎨 Auto-Exposure + Custom LUT: {os.path.basename(lut_files[0])}", flush=True)
         color_filter = f"{auto_wb_exp},lut3d=file='{lut_files[0]}':interp=trilinear,eq=contrast=1.04:saturation=1.08"
     else:
-        print(f"🎨 Auto-Exposure & White Balance + Preset: {COLOR_GRADE}", flush=True)
+        print(f"🎨 Auto-Exposure & White Balance + Preset: {COLOR_GRADE} | Framing: {FILL_MODE}", flush=True)
         color_filter = default_color
 
     parts, idx_p = [], 0
@@ -281,12 +422,13 @@ def main():
         print(f"✂️ [{cname}] ({d:.1f}s) -> Smart Pick: {st:.2f}s മുതൽ {cd:.2f}s എടുക്കുന്നു", flush=True)
 
         trf, out = f"work/t_{idx_p}.trf", f"work/p_{idx_p:04d}.mp4"
-        sp = f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,format=yuv420p"
+        det_mode = "crop" if FILL_MODE == "crop" else "pad"
+        _, sp_det = build_video_filter(W, H, det_mode, "")
 
         det = subprocess.run(
             [
                 "ffmpeg", "-y", "-ss", str(st), "-t", str(cd), "-i", c,
-                "-vf", f"{sp},vidstabdetect=shakiness=5:accuracy=8:result={trf}",
+                "-vf", f"{sp_det},vidstabdetect=shakiness=5:accuracy=8:result={trf}",
                 "-f", "null", "-",
             ],
             capture_output=True,
@@ -294,14 +436,15 @@ def main():
         )
 
         if det.returncode == 0 and os.path.exists(trf):
-            vf_primary = f"{sp},vidstabtransform=input={trf}:smoothing=14:zoom=4,{color_filter}"
+            post_primary = f"vidstabtransform=input={trf}:smoothing=14:zoom=4,{color_filter}"
         else:
-            vf_primary = f"{sp},{color_filter}"
+            post_primary = color_filter
 
-        res = run_encode(c, st, cd, vf_primary, has_audio, True, out)
+        is_complex, vf_primary = build_video_filter(W, H, FILL_MODE, post_primary)
+        res = run_encode(c, st, cd, is_complex, vf_primary, has_audio, True, out)
         if res.returncode != 0 or not os.path.exists(out) or os.path.getsize(out) < 1024:
-            vf_safe = f"{sp},eq=contrast=1.05:saturation=1.10"
-            res = run_encode(c, st, cd, vf_safe, has_audio, False, out)
+            is_c_safe, vf_safe = build_video_filter(W, H, FILL_MODE, "eq=contrast=1.05:saturation=1.10")
+            res = run_encode(c, st, cd, is_c_safe, vf_safe, has_audio, False, out)
 
         if res.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 1024:
             parts.append(out)
@@ -315,42 +458,102 @@ def main():
         raise RuntimeError("No valid video segments were rendered!")
 
     print(f"✅ ആകെ {len(parts)} ക്ലിപ്പുകളിൽ നിന്നുള്ള ഹൈലൈറ്റ് കട്ടുകൾ കൂട്ടിച്ചേർക്കുന്നു...", flush=True)
-    with open("work/list.txt", "w", encoding="utf-8") as f:
-        for p in parts:
-            f.write(f"file '{os.path.abspath(p)}'\n")
+    merge_clips(parts, TRANSITION_STYLE, "work/merged.mp4")
 
-    merge_res = subprocess.run(
-        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "work/list.txt", "-c", "copy", "work/merged.mp4"],
-        capture_output=True,
-        text=True,
-    )
-    if merge_res.returncode != 0:
-        raise RuntimeError(f"Merge failed: {merge_res.stderr}")
+    _, _, total_dur, _ = get_info("work/merged.mp4")
+    enable_fade_out = total_dur > 2.5
 
-    # Smart BGM Ducking with Custom BGM Start Time
-    if bgm:
+    # Final pass: Hook Text + Watermark + End Video/Audio Fade-out + Audio Mode (ducking / bgm_only / original_only)
+    cmd = ["ffmpeg", "-y", "-i", "work/merged.mp4"]
+    next_idx = 1
+    bgm_idx = None
+    wm_idx = None
+
+    if use_bgm:
+        cmd.extend(["-stream_loop", "-1"])
+        if BGM_START > 0:
+            cmd.extend(["-ss", str(BGM_START)])
+        cmd.extend(["-i", bgm[0]])
+        bgm_idx = next_idx
+        next_idx += 1
+
+    if watermark_path:
+        cmd.extend(["-i", watermark_path])
+        wm_idx = next_idx
+        next_idx += 1
+
+    fc_parts = []
+    v_cur = "[0:v]"
+    v_filters = []
+
+    if HOOK_TEXT:
+        ass_path = "work/hook.ass"
+        write_hook_ass(HOOK_TEXT, W, H, total_dur, ass_path)
+        print(f"📝 Opening Hook Text ചേർക്കുന്നു: {HOOK_TEXT}", flush=True)
+        v_filters.append(f"ass={ass_path}")
+
+    if enable_fade_out:
+        v_fade_st = max(0.0, total_dur - 1.0)
+        v_filters.append(f"fade=t=out:st={v_fade_st:.2f}:d=1.0")
+
+    if v_filters:
+        fc_parts.append(f"{v_cur}{','.join(v_filters)}[vbase]")
+        v_cur = "[vbase]"
+
+    if wm_idx is not None:
+        wm_w = max(80, int(W * 0.14))
+        print(f"🏷️ Watermark ചേർക്കുന്നു: {os.path.basename(watermark_path)}", flush=True)
+        fc_parts.append(f"[{wm_idx}:v]scale={wm_w}:-1,format=rgba,colorchannelmixer=aa=0.85[wm]")
+        fc_parts.append(f"{v_cur}[wm]overlay=W-w-36:36[vfinal]")
+        v_cur = "[vfinal]"
+
+    need_v_reencode = v_cur != "[0:v]"
+
+    a_fade = f",afade=t=out:st={max(0.0, total_dur - 1.2):.2f}:d=1.2" if enable_fade_out else ""
+    if bgm_idx is not None and AUDIO_MODE == "bgm_only":
+        print(f"🎵 BGM Only മോഡ് ({os.path.basename(bgm[0])}, Start: {BGM_START:.1f}s)...", flush=True)
+        fc_parts.append(
+            f"[{bgm_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.85,"
+            f"loudnorm=I=-16:TP=-1.5:LRA=11{a_fade}[afinal]"
+        )
+        a_cur = "[afinal]"
+    elif bgm_idx is not None:
         print(
             f"🎵 Smart Audio Ducking ഉപയോഗിച്ച് BGM ചേർക്കുന്നു ({os.path.basename(bgm[0])}, Start: {BGM_START:.1f}s)...",
             flush=True,
         )
-        duck_filter = (
-            "[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.25[bg];"
-            "[0:a]asplit=2[orig][sc];"
-            "[bg][sc]sidechaincompress=threshold=0.035:ratio=6:attack=150:release=800[bg_ducked];"
-            "[orig][bg_ducked]amix=inputs=2:duration=first:dropout_transition=2[aout]"
-        )
-        bgm_cmd = ["ffmpeg", "-y", "-i", "work/merged.mp4", "-stream_loop", "-1"]
-        if BGM_START > 0:
-            bgm_cmd.extend(["-ss", str(BGM_START)])
-        bgm_cmd.extend(
-            [
-                "-i", bgm[0],
-                "-filter_complex", duck_filter,
-                "-map", "0:v", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-shortest", FINAL_FILE,
-            ]
-        )
-        bgm_res = subprocess.run(bgm_cmd, capture_output=True, text=True)
-        if bgm_res.returncode != 0:
+        fc_parts.append(f"[{bgm_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.25[bg]")
+        fc_parts.append("[0:a]asplit=2[orig][sc]")
+        fc_parts.append("[bg][sc]sidechaincompress=threshold=0.035:ratio=6:attack=150:release=800[bg_ducked]")
+        fc_parts.append(f"[orig][bg_ducked]amix=inputs=2:duration=first:dropout_transition=2{a_fade}[afinal]")
+        a_cur = "[afinal]"
+    else:
+        if AUDIO_MODE == "bgm_only" and not bgm:
+            print("⚠️ BGM ഫയൽ ഫോൾഡറിൽ ഇല്ലാത്തതിനാൽ ഒറിജിനൽ ഓഡിയോ ഉപയോഗിക്കുന്നു.", flush=True)
+        elif AUDIO_MODE == "original_only":
+            print("🔊 Original Audio Only മോഡ് ഉപയോഗിക്കുന്നു.", flush=True)
+        if enable_fade_out:
+            fc_parts.append(f"[0:a]afade=t=out:st={max(0.0, total_dur - 1.2):.2f}:d=1.2[afinal]")
+            a_cur = "[afinal]"
+        else:
+            a_cur = "0:a"
+
+    if fc_parts:
+        cmd.extend(["-filter_complex", ";".join(fc_parts)])
+        cmd.extend(["-map", v_cur if need_v_reencode else "0:v", "-map", a_cur])
+        if need_v_reencode:
+            cmd.extend(["-c:v", "libx264", "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p"])
+        else:
+            cmd.extend(["-c:v", "copy"])
+        if a_cur != "0:a":
+            cmd.extend(["-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k"])
+        else:
+            cmd.extend(["-c:a", "copy"])
+        cmd.extend(["-t", f"{total_dur:.3f}", "-shortest", FINAL_FILE])
+
+        final_res = subprocess.run(cmd, capture_output=True, text=True)
+        if final_res.returncode != 0 or not os.path.exists(FINAL_FILE) or os.path.getsize(FINAL_FILE) < 1024:
+            print(f"⚠️ Final polish pass failed ({final_res.stderr[-300:]}); saving merged video.", flush=True)
             shutil.move("work/merged.mp4", FINAL_FILE)
     else:
         shutil.move("work/merged.mp4", FINAL_FILE)
