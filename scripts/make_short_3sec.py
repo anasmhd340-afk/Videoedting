@@ -244,15 +244,15 @@ def run_encode(
                 "ffmpeg", "-y", "-ss", str(st), "-t", str(cd), "-i", clip_path,
                 "-filter_complex", v_filter, "-map", "[vout]", "-map", "0:a:0",
                 "-af", af_str, "-r", "30",
-                "-c:v", "libx264", "-preset", "fast", "-crf", "24", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "112k", "-shortest", out_path,
+                "-c:v", "libx264", "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", out_path,
             ]
         else:
             cmd = [
                 "ffmpeg", "-y", "-ss", str(st), "-t", str(cd), "-i", clip_path,
                 "-vf", v_filter, "-af", af_str, "-r", "30",
-                "-c:v", "libx264", "-preset", "fast", "-crf", "24", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "112k", "-shortest", out_path,
+                "-c:v", "libx264", "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", out_path,
             ]
     else:
         if is_complex:
@@ -260,27 +260,27 @@ def run_encode(
                 "ffmpeg", "-y", "-ss", str(st), "-t", str(cd), "-i", clip_path,
                 "-f", "lavfi", "-t", str(cd), "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
                 "-filter_complex", v_filter, "-map", "[vout]", "-map", "1:a:0", "-r", "30",
-                "-c:v", "libx264", "-preset", "fast", "-crf", "24", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "112k", "-shortest", out_path,
+                "-c:v", "libx264", "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", out_path,
             ]
         else:
             cmd = [
                 "ffmpeg", "-y", "-ss", str(st), "-t", str(cd), "-i", clip_path,
                 "-f", "lavfi", "-t", str(cd), "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
                 "-vf", v_filter, "-map", "0:v:0", "-map", "1:a:0", "-r", "30",
-                "-c:v", "libx264", "-preset", "fast", "-crf", "24", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "112k", "-shortest", out_path,
+                "-c:v", "libx264", "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", "-shortest", out_path,
             ]
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
 def merge_clips(parts: list, transition_style: str, out_path: str):
-    """Merge encoded clips using xfade/acrossfade transitions or fast concat."""
+    """Merge encoded clips using snappy xfade/acrossfade transitions or fast concat."""
     valid_transitions = {"fade", "dissolve", "slideleft", "wipeleft"}
     if transition_style in valid_transitions and len(parts) > 1:
         durs = [get_info(p)[2] for p in parts]
         min_d = min(durs)
-        td = round(min(0.35, max(0.15, min_d * 0.25)), 3)
+        td = round(min(0.24, max(0.14, min_d * 0.20)), 3)
         if min_d > td * 2.1:
             print(f"✨ '{transition_style}' ട്രാൻസിഷൻ ({td}s) ഉപയോഗിച്ച് ക്ലിപ്പുകൾ കൂട്ടിച്ചേർക്കുന്നു...", flush=True)
             cmd = ["ffmpeg", "-y"]
@@ -310,7 +310,7 @@ def merge_clips(parts: list, transition_style: str, out_path: str):
                 [
                     "-filter_complex", fc,
                     "-map", cur_v, "-map", cur_a,
-                    "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p",
+                    "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
                     "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
                     out_path,
                 ]
@@ -424,19 +424,24 @@ def main():
     else:
         cut_durations = [CLIP_SECONDS] * len(valid_items)
 
-    # Auto-Exposure & White Balance + Color Grade
+    # Punchy Auto-Exposure & White Balance + Sharpening + Color Grade
     auto_wb_exp = "normalize=independence=0:strength=0.30:smoothing=15"
+    crisp_sharp = "unsharp=5:5:0.55:5:5:0.0"
     presets = {
-        "cinematic": f"{auto_wb_exp},colorbalance=rs=-0.03:gs=0.02:bs=0.04:rh=0.04:gh=0.02:bh=-0.03,eq=contrast=1.07:saturation=1.15",
-        "natural": f"{auto_wb_exp},eq=contrast=1.03:saturation=1.05",
-        "vibrant": f"{auto_wb_exp},eq=contrast=1.09:saturation=1.26",
+        "cinematic": (
+            f"{auto_wb_exp},"
+            "colorbalance=rs=-0.03:gs=0.02:bs=0.05:rh=0.05:gh=0.02:bh=-0.03,"
+            f"eq=contrast=1.10:saturation=1.20:gamma=1.02,{crisp_sharp},vignette=PI/5"
+        ),
+        "natural": f"{auto_wb_exp},eq=contrast=1.05:saturation=1.08,{crisp_sharp}",
+        "vibrant": f"{auto_wb_exp},eq=contrast=1.12:saturation=1.30,{crisp_sharp}",
         "none": auto_wb_exp,
     }
     default_color = presets.get(COLOR_GRADE, presets["cinematic"])
 
     if lut_files:
         print(f"🎨 Auto-Exposure + Custom LUT: {os.path.basename(lut_files[0])}", flush=True)
-        color_filter = f"{auto_wb_exp},lut3d=file='{lut_files[0]}':interp=trilinear,eq=contrast=1.04:saturation=1.08"
+        color_filter = f"{auto_wb_exp},lut3d=file='{lut_files[0]}':interp=trilinear,eq=contrast=1.06:saturation=1.10,{crisp_sharp}"
     else:
         print(f"🎨 Auto-Exposure & White Balance + Preset: {COLOR_GRADE} | Framing: {FILL_MODE}", flush=True)
         color_filter = default_color
@@ -490,9 +495,9 @@ def main():
     merge_clips(parts, TRANSITION_STYLE, "work/merged.mp4")
 
     _, _, total_dur, _ = get_info("work/merged.mp4")
-    enable_fade_out = total_dur > 2.5
+    enable_fades = total_dur > 2.5
 
-    # Final pass: Hook Text + Watermark + End Video/Audio Fade-out + Balanced Audio Mode
+    # Final pass: Hook Text + Watermark + Smooth Intro/Outro Fades + 10% Video / Full BGM Audio Mix
     cmd = ["ffmpeg", "-y", "-i", "work/merged.mp4"]
     next_idx = 1
     bgm_idx = None
@@ -518,8 +523,9 @@ def main():
         print(f"📝 Opening Hook Text ചേർക്കുന്നു: {HOOK_TEXT}", flush=True)
         v_filters.append(f"ass={ass_path}")
 
-    if enable_fade_out:
+    if enable_fades:
         v_fade_st = max(0.0, total_dur - 1.0)
+        v_filters.append("fade=t=in:st=0:d=0.35")
         v_filters.append(f"fade=t=out:st={v_fade_st:.2f}:d=1.0")
 
     if v_filters:
@@ -535,25 +541,31 @@ def main():
 
     need_v_reencode = v_cur != "[0:v]"
 
-    a_fade = f",afade=t=out:st={max(0.0, total_dur - 1.2):.2f}:d=1.2" if enable_fade_out else ""
+    a_fades = (
+        f",afade=t=in:st=0:d=0.35,afade=t=out:st={max(0.0, total_dur - 1.2):.2f}:d=1.2"
+        if enable_fades
+        else ""
+    )
     if bgm_idx is not None and AUDIO_MODE == "bgm_only":
-        print(f"🎵 BGM Only മോഡ് ({os.path.basename(bgm[0])}, Start: {actual_bgm_start:.1f}s)...", flush=True)
+        print(f"🎵 BGM Only (100% Music) മോഡ് ({os.path.basename(bgm[0])}, Start: {actual_bgm_start:.1f}s)...", flush=True)
         fc_parts.append(
-            f"[{bgm_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.90,"
-            f"loudnorm=I=-16:TP=-1.5:LRA=11{a_fade}[afinal]"
+            f"[{bgm_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"loudnorm=I=-15:TP=-1.5:LRA=11,volume=1.0{a_fades}[afinal]"
         )
         a_cur = "[afinal]"
     elif bgm_idx is not None:
         print(
-            f"🎵 Balanced Smart Ducking ഉപയോഗിച്ച് BGM ചേർക്കുന്നു ({os.path.basename(bgm[0])}, Start: {actual_bgm_start:.1f}s)...",
+            f"🎵 10% വീഡിയോ ശബ്ദം + ഫുൾ മ്യൂസിക് മിക്സ് ({os.path.basename(bgm[0])}, Start: {actual_bgm_start:.1f}s)...",
             flush=True,
         )
-        fc_parts.append(f"[{bgm_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.45[bg]")
-        fc_parts.append("[0:a]asplit=2[orig][sc]")
-        fc_parts.append("[bg][sc]sidechaincompress=threshold=0.08:ratio=3:attack=120:release=600[bg_ducked]")
+        fc_parts.append("[0:a]volume=0.10[orig]")
         fc_parts.append(
-            f"[orig][bg_ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
-            f"alimiter=limit=0.95{a_fade}[afinal]"
+            f"[{bgm_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"loudnorm=I=-15:TP=-1.5:LRA=11,volume=0.95[bg]"
+        )
+        fc_parts.append(
+            f"[orig][bg]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+            f"alimiter=limit=0.95{a_fades}[afinal]"
         )
         a_cur = "[afinal]"
     else:
@@ -561,8 +573,10 @@ def main():
             print("⚠️ BGM ഫയൽ ലഭ്യമല്ലാത്തതിനാൽ ഒറിജിനൽ ഓഡിയോ ഉപയോഗിക്കുന്നു.", flush=True)
         elif AUDIO_MODE == "original_only":
             print("🔊 Original Audio Only മോഡ് ഉപയോഗിക്കുന്നു.", flush=True)
-        if enable_fade_out:
-            fc_parts.append(f"[0:a]afade=t=out:st={max(0.0, total_dur - 1.2):.2f}:d=1.2[afinal]")
+        if enable_fades:
+            fc_parts.append(
+                f"[0:a]afade=t=in:st=0:d=0.35,afade=t=out:st={max(0.0, total_dur - 1.2):.2f}:d=1.2[afinal]"
+            )
             a_cur = "[afinal]"
         else:
             a_cur = "0:a"
@@ -571,7 +585,7 @@ def main():
         cmd.extend(["-filter_complex", ";".join(fc_parts)])
         cmd.extend(["-map", v_cur if need_v_reencode else "0:v", "-map", a_cur])
         if need_v_reencode:
-            cmd.extend(["-c:v", "libx264", "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p"])
+            cmd.extend(["-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p"])
         else:
             cmd.extend(["-c:v", "copy"])
         if a_cur != "0:a":
@@ -583,13 +597,12 @@ def main():
         final_res = subprocess.run(cmd, capture_output=True, text=True)
         if final_res.returncode != 0 or not os.path.exists(FINAL_FILE) or os.path.getsize(FINAL_FILE) < 1024:
             print(f"⚠️ Final polish pass failed:\n{final_res.stderr[-600:]}", flush=True)
-            # Safe fallback: preserve BGM audio even if visual overlay failed
             if bgm_wav:
                 print("🔁 BGM മാത്രം ചേർത്ത് fallback ശ്രമിക്കുന്നു...", flush=True)
                 fb_af = (
-                    f"[1:a]volume=0.85{a_fade}[aout]"
+                    f"[1:a]volume=1.0{a_fades}[aout]"
                     if AUDIO_MODE == "bgm_only"
-                    else f"[1:a]volume=0.40[bg];[0:a][bg]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95{a_fade}[aout]"
+                    else f"[0:a]volume=0.10[orig];[1:a]volume=0.95[bg];[orig][bg]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95{a_fades}[aout]"
                 )
                 fb_res = subprocess.run(
                     [
