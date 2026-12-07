@@ -1,0 +1,72 @@
+name: Audio Noise Cancellation & Clarity
+
+on:
+  workflow_dispatch:
+    inputs:
+      drive_link:
+        description: 'Google Drive Folder Link'
+        required: true
+        type: string
+      output_prefix:
+        description: 'Output File Prefix (Example: Clean_Audio)'
+        required: true
+        default: 'Clean_Audio'
+        type: string
+      noise_level:
+        description: 'Noise Cancellation Strength (medium / strong / light)'
+        required: true
+        default: 'medium'
+        type: choice
+        options:
+          - medium
+          - strong
+          - light
+      voice_clarity:
+        description: 'Voice Clarity Style (studio / podcast / natural)'
+        required: true
+        default: 'studio'
+        type: choice
+        options:
+          - studio
+          - podcast
+          - natural
+      output_format:
+        description: 'Output Audio Format (mp3 / wav / m4a)'
+        required: true
+        default: 'mp3'
+        type: choice
+        options:
+          - mp3
+          - wav
+          - m4a
+      extract_from_video:
+        description: 'Also extract & clean audio from video files (.mp4/.mov/.mkv)'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  clean-audio:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libsndfile1
+          pip install -q gdown requests noisereduce soundfile numpy scipy
+
+      - name: Clean Audio & Enhance Clarity
+        env:
+          DRIVE_LINK: ${{ inputs['drive_link'] }}
+          OUTPUT_PREFIX: ${{ inputs['output_prefix'] }}
+          NOISE_LEVEL: ${{ inputs['noise_level'] }}
+          VOICE_CLARITY: ${{ inputs['voice_clarity'] }}
+          OUTPUT_FORMAT: ${{ inputs['output_format'] }}
+          EXTRACT_FROM_VIDEO: ${{ inputs['extract_from_video'] }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+        run: python3 scripts/clean_audio.py
